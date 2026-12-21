@@ -299,6 +299,52 @@ class TestClassificationAndScoring(unittest.TestCase):
             called_url = mock_http.call_args.args[0]
             self.assertIn("/a%2Fb/", called_url)
 
+    @patch("ip_purity_check.cli.http_get")
+    def test_check_scamalytics_v3_and_flat(self, mock_http) -> None:
+        env = {"SCAMALYTICS_API_URL": "https://api11.scamalytics.com/v3/demo", "SCAMALYTICS_API_KEY": "s/k"}
+        with patch.dict(os.environ, env, clear=False):
+            mock_http.return_value = ipc.HttpResponse(
+                ok=True, status=200,
+                body=json.dumps({"scamalytics": {"status": "ok", "scamalytics_score": 12, "scamalytics_risk": "low"}}),
+            )
+            r_low = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_low.status, "pass")
+            self.assertIn("s%2Fk", mock_http.call_args.args[0])
+
+            mock_http.return_value = ipc.HttpResponse(
+                ok=True, status=200,
+                body=json.dumps({"score": "85", "risk": "very high"}),
+            )
+            r_high = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_high.status, "fail")
+            self.assertEqual(r_high.penalty, 20)
+
+            mock_http.return_value = ipc.HttpResponse(
+                ok=True, status=200,
+                body=json.dumps({"score": "not-a-number", "risk": "low"}),
+            )
+            r_bad = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_bad.status, "warn")
+            self.assertIn("非数字", r_bad.summary)
+
+            mock_http.return_value = ipc.HttpResponse(
+                ok=True, status=200,
+                body=json.dumps({"score": 120, "risk": "low"}),
+            )
+            r_range = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_range.status, "warn")
+            self.assertIn("超出范围", r_range.summary)
+
+        with patch.dict(os.environ, {"SCAMALYTICS_API_URL": "http://insecure.example/v3/u", "SCAMALYTICS_API_KEY": "k"}, clear=False):
+            r_http = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_http.status, "warn")
+            self.assertIn("https://", r_http.summary)
+
+        with patch.dict(os.environ, {"SCAMALYTICS_API_URL": "https://api11.scamalytics.com/v3/u?key=x", "SCAMALYTICS_API_KEY": "k"}, clear=False):
+            r_qs = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_qs.status, "warn")
+            self.assertIn("查询参数", r_qs.summary)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,3 +8,5 @@ build/
 venv/
 .DS_Store
 .env
+macos/.build/
+macos/dist/

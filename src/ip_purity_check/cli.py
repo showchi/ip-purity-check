@@ -80,6 +80,18 @@ SERVICE_PROBES: List[Dict[str, str]] = [
         "kind": "api",
     },
     {
+        "id": "antigravity_api",
+        "name": "Antigravity API",
+        "url": "https://cloudcode-pa.googleapis.com/",
+        "kind": "api",
+    },
+    {
+        "id": "antigravity_daily",
+        "name": "Antigravity Daily",
+        "url": "https://daily-cloudcode-pa.googleapis.com/",
+        "kind": "api",
+    },
+    {
         "id": "google_oauth",
         "name": "Google OAuth",
         "url": "https://accounts.google.com/",
@@ -115,6 +127,7 @@ class CheckResult:
     details: str = ""
     penalty: int = 0
     critical: bool = False
+    id: str = ""
 
 
 @dataclass
@@ -478,13 +491,15 @@ def evaluate_service_probe(
 ) -> CheckResult:
     name = probe["name"]
     kind = probe["kind"]
+    probe_id = probe["id"]
     if not resp.ok:
         return CheckResult(
             name=f"服务: {name}",
             status="fail",
             summary=f"连接失败 ({resp.error or 'timeout'})",
             penalty=10 if kind == "api" else 6,
-            critical=(probe["id"] in ("openai_api", "claude_api")),
+            critical=(probe_id in ("openai_api", "claude_api")),
+            id=probe_id,
         )
 
     if detect_cloudflare_challenge(resp):
@@ -500,6 +515,7 @@ def evaluate_service_probe(
                     "请在浏览器实际打开确认，或可选安装 `pip install curl_cffi` 启用浏览器 TLS 指纹探测"
                 ),
                 penalty=2,
+                id=probe_id,
             )
         details = (
             "模拟浏览器 TLS 指纹后仍触发质询，说明该出口 IP 在目标平台信誉偏低，容易反复弹盾"
@@ -512,6 +528,7 @@ def evaluate_service_probe(
             summary=f"触发 Cloudflare 人机验证 (HTTP {resp.status}, {resp.latency_ms}ms)",
             details=details,
             penalty=10,
+            id=probe_id,
         )
 
     if resp.status in (403, 451):
@@ -525,7 +542,8 @@ def evaluate_service_probe(
             summary=f"HTTP {resp.status} 被拦截 ({resp.latency_ms}ms)",
             details=hint,
             penalty=12,
-            critical=(probe["id"] in ("openai_api", "claude_api")),
+            critical=(probe_id in ("openai_api", "claude_api")),
+            id=probe_id,
         )
 
     if kind == "api":
@@ -546,6 +564,7 @@ def evaluate_service_probe(
                 status=status_level,
                 summary=f"可达 ({status_text}, {resp.latency_ms}ms)",
                 penalty=penalty,
+                id=probe_id,
             )
     else:
         if resp.status in (200, 301, 302, 303, 307, 308):
@@ -556,6 +575,7 @@ def evaluate_service_probe(
                 status=status_level,
                 summary=f"可达 (HTTP {resp.status}, {resp.latency_ms}ms)",
                 penalty=penalty,
+                id=probe_id,
             )
 
     return CheckResult(
@@ -563,6 +583,7 @@ def evaluate_service_probe(
         status="warn",
         summary=f"异常状态码 HTTP {resp.status} ({resp.latency_ms}ms)",
         penalty=4,
+        id=probe_id,
     )
 
 
@@ -840,13 +861,72 @@ def check_ipqs(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult
     return CheckResult(name="IPQualityScore 欺诈分", status="pass", summary=f"低风险 (分值 {fraud}/100, 标记: {flag_str})")
 
 
+def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult:
+    api_key = os.environ.get("SCAMALYTICS_API_KEY", "").strip()
+    api_url = os.environ.get("SCAMALYTICS_API_URL", "").strip()
+    if not api_key or not api_url or not ip:
+        return CheckResult(
+            name="Scamalytics 欺诈分",
+            status="skip",
+            summary="未配置 SCAMALYTICS_API_URL / SCAMALYTICS_API_KEY（已提供网页补检链接）",
+        )
+    if not api_url.lower().startswith("https://"):
+        return CheckResult(
+            name="Scamalytics 欺诈分",
+            status="warn",
+            summary="SCAMALYTICS_API_URL 必须使用 https://（拒绝明文传输密钥）",
+        )
+    if "?" in api_url or "key=" in api_url.lower():
+        return CheckResult(
+            name="Scamalytics 欺诈分",
+            status="warn",
+            summary="SCAMALYTICS_API_URL 请勿包含查询参数（如 ?key=...&ip=...），工具会自动拼接",
+        )
+    url = (
+        f"{api_url}?key={urllib.parse.quote(api_key, safe='')}"
+        f"&ip={urllib.parse.quote(ip, safe=':')}"
+    )
+    resp = http_get(url, proxy, direct, timeout=timeout)
+    if not resp.ok:
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"网络请求失败 ({resp.error or 'timeout'})")
+    if resp.status == 429:
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary="API 触发限流 (HTTP 429)")
+    if resp.status in (401, 403):
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"API 鉴权失败 (HTTP {resp.status})，请检查 Key/URL")
+    if resp.status != 200:
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"API 查询失败 (HTTP {resp.status})")
+    raw = _safe_json(resp.body)
+    sc = raw.get("scamalytics") if isinstance(raw.get("scamalytics"), dict) else raw
+    status_val = str(sc.get("status", "")).lower()
+    if status_val == "error":
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=str(sc.get("error", "API 返回错误")))
+    raw_score = sc.get("scamalytics_score") if "scamalytics_score" in sc else sc.get("score")
+    if raw_score is None or isinstance(raw_score, bool):
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary="API 返回格式异常")
+    try:
+        score = int(str(raw_score).strip())
+    except (TypeError, ValueError):
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary="API 返回分值非数字")
+    if score < 0 or score > 100:
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"API 返回分值超出范围 ({score})")
+    risk = str(sc.get("scamalytics_risk") or sc.get("risk") or "").lower().strip()
+    risk_suffix = f", 风险: {risk}" if risk else ""
+    if score >= 75 or risk in ("very high", "very_high"):
+        return CheckResult(name="Scamalytics 欺诈分", status="fail", summary=f"高风险 (分值 {score}/100{risk_suffix})", penalty=20)
+    if score >= 40 or risk == "high":
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"偏高风险 (分值 {score}/100{risk_suffix})", penalty=10)
+    if score >= 20 or risk == "medium":
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"中度风险 (分值 {score}/100{risk_suffix})", penalty=5)
+    return CheckResult(name="Scamalytics 欺诈分", status="pass", summary=f"低风险 (分值 {score}/100{risk_suffix})")
+
+
 def run_all_checks(proxy: str, proxy_source: str, direct: bool, timeout: float) -> Report:
     t0 = time.monotonic()
     report = Report(proxy_used=_redact_proxy_url(proxy) if proxy else "none", proxy_source=proxy_source)
     use_browser_tls = has_browser_tls_client()
     web_client_mode = "browser-tls" if use_browser_tls else "curl"
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
         f_v4 = pool.submit(fetch_ipv4_info, proxy, direct, timeout)
         f_v6 = pool.submit(fetch_ipv6_info, proxy, direct, timeout)
         f_probes = {
@@ -948,10 +1028,12 @@ def run_all_checks(proxy: str, proxy_source: str, direct: bool, timeout: float) 
     checks.append(evaluate_ipv6_leak(report.country, report.ipv6, report.ipv6_country))
 
     if report.ipv4:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             f_abuse = pool.submit(check_abuseipdb, report.ipv4, proxy, direct, timeout)
+            f_scam = pool.submit(check_scamalytics, report.ipv4, proxy, direct, timeout)
             f_ipqs = pool.submit(check_ipqs, report.ipv4, proxy, direct, timeout)
             checks.append(f_abuse.result())
+            checks.append(f_scam.result())
             checks.append(f_ipqs.result())
 
     for probe in SERVICE_PROBES:
@@ -1022,7 +1104,12 @@ def format_report(report: Report, use_color: bool = True) -> str:
     return "\n".join(lines)
 
 
-ALLOWED_ENV_KEYS = frozenset({"ABUSEIPDB_API_KEY", "IPQS_API_KEY"})
+ALLOWED_ENV_KEYS = frozenset({
+    "ABUSEIPDB_API_KEY",
+    "IPQS_API_KEY",
+    "SCAMALYTICS_API_KEY",
+    "SCAMALYTICS_API_URL",
+})
 
 
 def _unquote_env_value(value: str) -> str:

@@ -53,8 +53,12 @@
 | `https://api.openai.com/v1/models` | API | Codex / OpenAI API | `200/400/401/404/405` 且 `< 2.5s` |
 | `https://claude.ai/` | Web | Claude 网页端与账号登录 | `200/3xx` 且 `< 3s`（未触发 CF 质询） |
 | `https://api.anthropic.com/v1/messages` | API | Claude Code / Anthropic API | `200/400/401/404/405` 且 `< 2.5s` |
-| `https://generativelanguage.googleapis.com/` | API | Gemini / Antigravity API | `200/400/401/404/405` 且 `< 2.5s` |
+| `https://generativelanguage.googleapis.com/` | API | Gemini API | `200/400/401/404/405` 且 `< 2.5s` |
+| `https://cloudcode-pa.googleapis.com/` | API | Antigravity 控制面 API | `200/400/401/404/405` 且 `< 2.5s` |
+| `https://daily-cloudcode-pa.googleapis.com/` | API | Antigravity Daily API | `200/400/401/404/405` 且 `< 2.5s` |
 | `https://accounts.google.com/` | Web | Google OAuth 登录回调 | `200/3xx` 且 `< 3s` |
+
+> **Antigravity 说明**：Antigravity 使用 `cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com`，与普通 Gemini API 不同。无鉴权探测只能确认**网络可达、延迟和分流是否正确**；“Google 账号归属地区是否合规”需登录后才能判定。
 
 - **为什么不带 Key 返回 `401/404/405` 也算 PASS？**  
   因为这些状态码证明你的 TCP/TLS/代理/地区**已经成功穿过平台边缘防火墙到达业务鉴权层**；如果被地区限制、代理丢包、TLS 重置或 Cloudflare 拦截，你根本拿不到业务层的 `401/405`，而是会收到超时、`TLS connect error`、`403` 或 `cf-mitigated: challenge`。
@@ -63,8 +67,9 @@
   - **默认 `curl` 模式下**：由于 `claude.ai` 等站点对非浏览器 TLS/HTTP2 指纹（JA3/JA4）极其敏感，连干净出口也经常触发质询。因此工具将其判定为 **`[WARN]`（仅扣 2 分）**，明确标注 `[curl 指纹]`，避免“假阳性固定扣分”掩盖节点本身 API 表现优异的事实。
   - **可选 `curl_cffi` 浏览器 TLS 指纹模式下**（用户按需 `pip install curl_cffi`，非强制依赖）：若模拟浏览器 TLS 指纹后仍触发 Cloudflare 质询，则判定为 **`[FAIL]`（扣 10 分）**。
   - **真实拦截不受影响**：超时、`TLS connect error`、非 Cloudflare 质询的 `403` / `451` / `unsupported_country` 在任何模式下都保持 **`[FAIL]`**。
+  - **macOS 菜单栏 App 增强**：`IPPurityBar` 会额外使用临时 `WKWebView`（Safari 内核，`.nonPersistent()`）对 `claude.ai` 做只读探测并覆盖 `Claude Web` 评分（正常 `0`、触发人机验证 `[WARN] -8`、地区/策略拦截 `[FAIL] -12`、超时/连接失败 `[FAIL] -6`、页面脚本读取异常 `[WARN] 0` 避免误判通过）；在 macOS 13 或自定义代理协议/格式无法解析（如缺端口、非 `http/https/socks5`）时自动跳过该覆盖，避免直连结果误判。
 
-### 5. 可选第三方风险库（AbuseIPDB / IPQS）
+### 5. 可选第三方风险库（AbuseIPDB / Scamalytics / IPQS）
 - 详见 [api-keys.md](api-keys.md)。配置后自动扣分，未配置则 `[SKIP]` 并生成含当前 IP 的直达网页链接。
 
 ---

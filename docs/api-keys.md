@@ -11,9 +11,10 @@
 | 出口 IP / 国家 / 城市 / ASN / 时区 | **不需要** | `ipinfo.io/json`（兜底 `ipwho.is` / `api.ipify.org`） | 正常运行（免费公开额度） |
 | IP 类型（`hosting` / `proxy` / `mobile`） | **不需要** | `ip-api.com/json` + 关键词交叉规则 | 正常运行（免费公开额度） |
 | IPv6 泄漏检测 | **不需要** | `curl -6 ipinfo.io/json` | 正常运行 |
-| AI Agent 6 大端点连通性与风控探测 | **不需要** | 官方 Web / API 端点无鉴权探测 | 正常运行 |
+| AI Agent 8 大端点连通性与风控探测 | **不需要** | 官方 Web / API 端点无鉴权探测 | 正常运行 |
 | **AbuseIPDB 历史滥用举报** | **需要（可选）** | `api.abuseipdb.com/api/v2/check` | 自动标为 `[SKIP]`，末尾附上带当前 IP 的网页直达链接 |
-| **IPQualityScore (IPQS) 欺诈分** | **需要（可选）** | `ipqualityscore.com/api/json/ip` | 自动标为 `[SKIP]`，末尾附上 Scamalytics 等网页直达链接 |
+| **Scamalytics 欺诈分** | **需要（可选）** | 用户专属 endpoint（如 `api11.scamalytics.com/v3/<user>`） | 自动标为 `[SKIP]`，末尾附上 Scamalytics 网页直达链接 |
+| **IPQualityScore (IPQS) 欺诈分** | **需要（可选）** | `ipqualityscore.com/api/json/ip` | 自动标为 `[SKIP]`，末尾附上网页直达链接 |
 
 > **说明**：我们**不会**要求你提供 OpenAI、Anthropic 或 Google 的 API Key。对官方 API 的连通性探测只发送无鉴权请求，利用 HTTP `401 / 404 / 405` 即可判断网络层可达且未被地区/WAF 拦截，零账号风险、零 Token 费用。
 
@@ -31,7 +32,17 @@
   - `abuseConfidenceScore >= 15` 或 举报次数 `>= 5`：`[WARN]` 轻中度历史举报（扣 8 分）
   - 其他：`[PASS]` 干净（不扣分）
 
-### 2. IPQualityScore（`IPQS_API_KEY`）
+### 2. Scamalytics（`SCAMALYTICS_API_URL` + `SCAMALYTICS_API_KEY`）
+
+- **查什么**：IP 欺诈分（`0–100`）与风险等级（`low` / `medium` / `high` / `very high`），支持 v3 嵌套 JSON 与扁平 JSON 两种返回格式。
+- **申请方式**：在 [Scamalytics](https://scamalytics.com/) 申请免费 API Key（每月约 5,000 次，以官网最新政策为准），批准后从邮件获取专属 API URL（**强制 `https://`**，请勿包含 `?key=...&ip=...`，工具会自动拼接参数）和 API Key。
+- **评分规则**：
+  - `score >= 75` 或 `risk` 为 `"very high"` / `"very_high"`：`[FAIL]` 高风险（扣 20 分）
+  - `score >= 40` 或 `risk == "high"`：`[WARN]` 偏高风险（扣 10 分）
+  - `score >= 20` 或 `risk == "medium"`：`[WARN]` 中度风险（扣 5 分）
+  - 其他：`[PASS]` 低风险（不扣分）；网络错误、`429`、`401/403`、非 `200` 或异常/非数字分值均降级为 `[WARN]`（扣 `0` 分）。
+
+### 3. IPQualityScore（`IPQS_API_KEY`）
 
 - **查什么**：对代理/VPN/Tor 识别非常严格的综合欺诈分（`fraud_score`，0–100），以及 `proxy` / `vpn` / `tor` / `recent_abuse` 布尔标记。
 - **申请方式**：在 [IPQualityScore](https://www.ipqualityscore.com/) 注册免费账号，在控制台获取 API Key。
@@ -45,11 +56,13 @@
 
 ## 三、如何安全地配置环境变量
 
-仅在需要时于终端导出，或放在本地 `.env` 文件中（权限建议 `chmod 600 .env`，工具启动时会自动加载当前目录 `.env` 中白名单内的 `ABUSEIPDB_API_KEY` 与 `IPQS_API_KEY`），**不要把 Key 写死到代码或提交进 Git 仓库**：
+仅在需要时于终端导出，或放在本地 `.env` 文件中（权限建议 `chmod 600 .env`，工具启动时会自动加载当前目录 `.env` 中白名单内的 `ABUSEIPDB_API_KEY`、`SCAMALYTICS_API_URL`、`SCAMALYTICS_API_KEY` 与 `IPQS_API_KEY`；在 macOS 菜单栏 App 内置模式下若未填写仓库目录，也会自动尝试读取 `~/.config/ip-purity-check/.env`），**不要把 Key 写死到代码或提交进 Git 仓库**：
 
 ```bash
 # 临时生效（当前终端窗口）
 export ABUSEIPDB_API_KEY="你的_abuseipdb_key"
+export SCAMALYTICS_API_URL="https://api11.scamalytics.com/v3/<你的用户名>/"
+export SCAMALYTICS_API_KEY="你的_scamalytics_key"
 export IPQS_API_KEY="你的_ipqs_key"
 
 ip-purity-check
@@ -62,4 +75,3 @@ ip-purity-check
 ## 四、未来若扩展的可能数据源（均可选）
 
 - **ipinfo.io Token（`IPINFO_TOKEN`）**：目前免 Token 足够个人使用；若未来面向团队高频调用触发限流，再补充即可。
-- **Scamalytics API**：目前 Scamalytics 免费版无公开免签 API，因此工具直接输出 `https://scamalytics.com/ip/<当前IP>` 链接供一键补检。

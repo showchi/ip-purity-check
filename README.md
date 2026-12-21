@@ -7,6 +7,7 @@
 - **[测试项目、依据与 Agent 用户提醒](docs/methodology.md)**：为什么这样测、每项指标的原理、评分阈值、已知局限与避坑清单
 - **[API Key 配置说明](docs/api-keys.md)**：哪些检测免 Key、哪些可选需要 Key、怎么申请与安全配置
 - **[Homebrew 发行指南](docs/homebrew-release.md)**：从 GitHub Release 到 `brew tap && brew install` 的完整发布步骤
+- **[macOS 菜单栏 App (`IPPurityBar`)](macos/README.md)**：原生 SwiftUI `MenuBarExtra` 常驻客户端、DMG 打包与开机自启
 
 ## 安装方式
 
@@ -51,6 +52,8 @@ ip-purity-check --no-color
 
 ```bash
 export ABUSEIPDB_API_KEY="你的_key"
+export SCAMALYTICS_API_URL="https://api11.scamalytics.com/v3/<你的用户名>/"
+export SCAMALYTICS_API_KEY="你的_key"
 export IPQS_API_KEY="你的_key"
 ip-purity-check
 ```
