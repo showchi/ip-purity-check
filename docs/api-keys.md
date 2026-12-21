@@ -1,0 +1,65 @@
+# API Key 配置说明
+
+`ip-purity-check` 默认**零 API Key 也能完整运行**，但接入第三方风险库 API 后，可以把原本需要点开网页人工核对的“欺诈分 / 历史滥用举报次数”自动化纳入总分计算。
+
+---
+
+## 一、免 Key vs 需要 Key 的项目总览
+
+| 检测模块 | 是否需要 API Key | 默认数据源 | 未配置 Key 时的行为 |
+| :--- | :--- | :--- | :--- |
+| 出口 IP / 国家 / 城市 / ASN / 时区 | **不需要** | `ipinfo.io/json` | 正常运行（免费公开额度） |
+| IP 类型（`hosting` / `proxy` / `mobile`） | **不需要** | `ip-api.com/json` + 关键词交叉规则 | 正常运行（免费公开额度） |
+| IPv6 泄漏检测 | **不需要** | `curl -6 ipinfo.io/json` | 正常运行 |
+| AI Agent 6 大端点连通性与风控探测 | **不需要** | 官方 Web / API 端点无鉴权探测 | 正常运行 |
+| **AbuseIPDB 历史滥用举报** | **需要（可选）** | `api.abuseipdb.com/api/v2/check` | 自动标为 `[SKIP]`，末尾附上带当前 IP 的网页直达链接 |
+| **IPQualityScore (IPQS) 欺诈分** | **需要（可选）** | `ipqualityscore.com/api/json/ip` | 自动标为 `[SKIP]`，末尾附上 Scamalytics 等网页直达链接 |
+
+> **说明**：我们**不会**要求你提供 OpenAI、Anthropic 或 Google 的 API Key。对官方 API 的连通性探测只发送无鉴权请求，利用 HTTP `401 / 404 / 405` 即可判断网络层可达且未被地区/WAF 拦截，零账号风险、零 Token 费用。
+
+---
+
+## 二、需要你自行申请的可选 Key
+
+### 1. AbuseIPDB（`ABUSEIPDB_API_KEY`）
+
+- **查什么**：过去 90 天内该出口 IP 被全球管理员/防火墙举报的恶意行为次数与置信分（`abuseConfidenceScore`，0–100）。
+- **申请方式**：在 [AbuseIPDB](https://www.abuseipdb.com/) 注册免费账号，进入 Account → API 创建 Key。
+- **免费额度**：通常支持每日约 1,000 次免费查询（以官网最新策略为准），个人日常体检完全用不完。
+- **评分规则**：
+  - `abuseConfidenceScore >= 50`：`[FAIL]` 高风险（扣 20 分）
+  - `abuseConfidenceScore >= 15` 或 举报次数 `>= 5`：`[WARN]` 轻中度历史举报（扣 8 分）
+  - 其他：`[PASS]` 干净（不扣分）
+
+### 2. IPQualityScore（`IPQS_API_KEY`）
+
+- **查什么**：对代理/VPN/Tor 识别非常严格的综合欺诈分（`fraud_score`，0–100），以及 `proxy` / `vpn` / `tor` / `recent_abuse` 布尔标记。
+- **申请方式**：在 [IPQualityScore](https://www.ipqualityscore.com/) 注册免费账号，在控制台获取 API Key。
+- **免费额度**：一般按月提供免费额度（以官网最新策略为准）。
+- **评分规则**：
+  - `recent_abuse == true` 或 `fraud_score >= 75`：`[FAIL]` 高风险（扣 20 分）
+  - `fraud_score >= 40` 或命中任一 `proxy/vpn/tor` 标记：`[WARN]` 中度风险（扣 8 分）
+  - 其他：`[PASS]` 低风险（不扣分）
+
+---
+
+## 三、如何安全地配置环境变量
+
+仅在需要时于终端导出，**不要把 Key 写死到代码或提交进 Git 仓库**：
+
+```bash
+# 临时生效（当前终端窗口）
+export ABUSEIPDB_API_KEY="你的_abuseipdb_key"
+export IPQS_API_KEY="你的_ipqs_key"
+
+ip-purity-check
+```
+
+若想长期使用，可写入你本地的 `~/.zshrc` 或 `~/.bashrc`，然后执行 `source ~/.zshrc`。
+
+---
+
+## 四、未来若扩展的可能数据源（均可选）
+
+- **ipinfo.io Token（`IPINFO_TOKEN`）**：目前免 Token 足够个人使用；若未来面向团队高频调用触发限流，再补充即可。
+- **Scamalytics API**：目前 Scamalytics 免费版无公开免签 API，因此工具直接输出 `https://scamalytics.com/ip/<当前IP>` 链接供一键补检。
