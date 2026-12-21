@@ -35,11 +35,15 @@ ip-purity-check
 ip-purity-check --proxy http://127.0.0.1:7890
 ip-purity-check --proxy socks5h://127.0.0.1:1080
 
-# 3. 强制直连对比 / JSON 输出 / 查看版本
+# 3. 强制直连对比 / JSON 输出 / 查看版本 / 调整超时 / 禁用颜色
 ip-purity-check --direct
 ip-purity-check --json
 ip-purity-check --version
+ip-purity-check --timeout 5
+ip-purity-check --no-color
 ```
+
+退出码：`PASS` / `WARN` 返回 `0`，`FAIL` 返回 `2`。
 
 ## 可选：接入真实欺诈分 API
 

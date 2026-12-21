@@ -20,19 +20,21 @@
 ## 二、逐项说明：测什么、依据与判断原理
 
 ### 1. 出口 IP 与地区合规性
-- **测试方法**：强制 IPv4（`curl -4`）请求 `https://ipinfo.io/json`，获取真实出口 IP、国家码、城市、ASN、组织名称与时区。
+- **测试方法**：强制 IPv4（`curl -4`）依次请求主源 `https://ipinfo.io/json`、HTTPS 兜底源 `https://ipwho.is/`、分类补充源 `http://ip-api.com/json` 以及纯 IP 兜底源 `https://api.ipify.org?format=json`，获取真实出口 IP、国家码、城市、ASN、组织名称与时区。
 - **判断依据**：
   - 主流支持地区（`US`、`JP`、`SG`、`GB`、`DE`、`NL`、`CA`、`AU`、`KR`、`TW`、`FR`）判 `[PASS]`；
   - 常见受限地区（`CN`、`HK`、`MO`、`RU`、`BY`、`IR`、`KP`、`SY`、`CU`、`VE`）判 `[FAIL]`（关键项，扣 40 分，直接决定总评为 `FAIL`）；
-  - 其余地区判 `[WARN]`（提醒人工确认目标平台支持列表）。
+  - 其余非主流地区判 `[WARN]`（扣 6 分，提醒人工确认目标平台支持列表）；
+  - 若所有 IP 查询源均失败：若**至少 1 个 AI 服务可达**（多为共享 IP 触发查询接口 `429` 限流），判 `[WARN]`（扣 15 分，非关键项）并附各源报错详情；若**全部 AI 服务也不可达**，判 `[FAIL]`（关键项，扣 40 分）。
 - **为什么有效**：即使你的 IP 干净、延迟极低，只要出口落在 `HK` 等受限地区，OpenAI / Claude 等服务仍会直接拦截或超时（实测中 HK 节点即为 `10/100 FAIL`）。
 
 ### 2. IP 类型判定（住宅/ISP vs 机房 IDC vs Proxy/VPN）
-- **测试方法**：交叉 `ip-api.com` 的 `hosting` / `proxy` / `mobile` 字段与 ASN/ISP 关键词表（AWS、Oracle、Akamai/Linode、Cloudflare、DigitalOcean、Vultr 等）。
+- **测试方法**：交叉 `ip-api.com` 的 `hosting` / `proxy` / `mobile` 字段与 ASN/ISP 关键词表（AWS、Oracle、Akamai/Linode、G-Core Labs、Cloudflare、DigitalOcean、Vultr 等）。
 - **判断依据**：
   - `isp/residential` / `mobile`：`[PASS]`（0 扣分）
   - `hosting`（机房/云厂商段）：`[WARN]`（扣 15 分）
-  - `proxy/vpn`（被公共库直接标为代理/VPN）：`[FAIL]`（扣 20 分）
+  - `proxy/vpn`（被公共库直接标为代理/VPN）：`[FAIL]`（扣 20 分，非关键项；若其余项全满分则仍为 `80/100 PASS`，请结合自身主力号风控容忍度权衡）
+  - `unknown`（未能识别）：`[WARN]`（扣 5 分）
 - **为什么有效**：AI 平台对“大量未知用户共用同一云厂商或 WARP 出口”最为敏感。公共库标为 `proxy/vpn` 的 IP 通常同时出现在商业风控情报里。
 
 ### 3. IPv6 泄漏检测
@@ -56,6 +58,7 @@
 
 - **为什么不带 Key 返回 `401/404/405` 也算 PASS？**  
   因为这些状态码证明你的 TCP/TLS/代理/地区**已经成功穿过平台边缘防火墙到达业务鉴权层**；如果被地区限制、代理丢包、TLS 重置或 Cloudflare 拦截，你根本拿不到业务层的 `401/405`，而是会收到超时、`TLS connect error`、`403` 或 `cf-mitigated: challenge`。
+- **延迟与异常状态码**：API 探测 `>= 2.5s` 或 Web 探测 `>= 3s` 判 `[WARN]`（扣 3 分）；其余非预期状态码判 `[WARN]`（扣 4 分）。
 - **Cloudflare 质询识别（已针对 `curl` 指纹做降权优化）**：检测响应头 `cf-mitigated: challenge` 及页面特征（如 `Just a moment...`、`challenge-platform`）。
   - **默认 `curl` 模式下**：由于 `claude.ai` 等站点对非浏览器 TLS/HTTP2 指纹（JA3/JA4）极其敏感，连干净出口也经常触发质询。因此工具将其判定为 **`[WARN]`（仅扣 2 分）**，明确标注 `[curl 指纹]`，避免“假阳性固定扣分”掩盖节点本身 API 表现优异的事实。
   - **可选 `curl_cffi` 浏览器 TLS 指纹模式下**（用户按需 `pip install curl_cffi`，非强制依赖）：若模拟浏览器 TLS 指纹后仍触发 Cloudflare 质询，则判定为 **`[FAIL]`（扣 10 分）**。
