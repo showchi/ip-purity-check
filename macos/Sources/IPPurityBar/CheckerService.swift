@@ -131,8 +131,8 @@ final class CheckerService: ObservableObject {
         if isChecking && report == nil {
             return "…"
         }
-        if let report {
-            return "\(report.score)"
+        if let report, let score = report.score {
+            return "\(score)"
         }
         return "—"
     }
@@ -159,9 +159,15 @@ final class CheckerService: ObservableObject {
         }
     }
 
-    /// 自动检测最近几次是否出现不同 IP 或 ASN（识别多出口池 / 负载均衡节点）
+    /// 仅在相同 scoringVersion 与 proxyMode 的最近 5 条记录内检测出口漂移，避免跨环境/跨版本混算
     var driftMessage: String? {
-        let recent = history.prefix(5).filter { !$0.ipv4.isEmpty }
+        guard let current = report else { return nil }
+        let currentVersion = current.scoringVersion ?? "1.0"
+        let currentMode = current.proxySource
+        let recent = history
+            .filter { ($0.scoringVersion ?? "1.0") == currentVersion && $0.proxyMode == currentMode }
+            .prefix(5)
+            .filter { !$0.ipv4.isEmpty }
         guard recent.count >= 2 else { return nil }
         let uniqueIPs = Set(recent.map(\.ipv4))
         let uniqueASNs = Set(recent.map(\.asn).filter { !$0.isEmpty })
@@ -236,7 +242,7 @@ final class CheckerService: ObservableObject {
             }
 
             let decoded = try JSONDecoder().decode(PurityReport.self, from: data)
-            let merged = claudeResult.map { Self.applyingClaudeProbe($0, to: decoded) } ?? decoded
+            let merged = claudeResult.map { Self.applyingClaudeProbe($0, to: decoded, l10n: l10n) } ?? decoded
             self.report = merged
             self.lastUpdated = Date()
             if !merged.ipv4.isEmpty {
@@ -246,7 +252,9 @@ final class CheckerService: ObservableObject {
                     asn: merged.asn,
                     country: merged.country,
                     score: merged.score,
-                    verdict: merged.verdict
+                    verdict: merged.verdict,
+                    scoringVersion: merged.scoringVersion,
+                    proxyMode: merged.proxySource
                 )
                 history.insert(snap, at: 0)
                 let cutoff = Date().addingTimeInterval(-TimeInterval(historyRetentionDays * 86_400))
@@ -258,45 +266,95 @@ final class CheckerService: ObservableObject {
         }
     }
 
-    private static func applyingClaudeProbe(_ probe: ClaudeWebProbeResult, to report: PurityReport) -> PurityReport {
+    /// 保留 curl 与 WKWebView 双证据，不再粗暴覆盖删除原有检测项
+    private static func applyingClaudeProbe(_ probe: ClaudeWebProbeResult, to report: PurityReport, l10n: L10n) -> PurityReport {
         var newChecks = report.checks
-        let replacement = CheckItem(
-            checkId: "claude_web",
-            name: "服务: Claude Web",
+        let safariIsChallenge = probe.status == "warn" && probe.summary.contains("人机验证")
+        let safariCheck = CheckItem(
+            checkId: "claude_web_safari",
+            name: "服务: Claude Web (Safari 内核)",
             status: probe.status,
             summary: probe.summary,
             details: probe.details,
             penalty: probe.penalty,
-            critical: false
+            critical: false,
+            reasonCode: safariIsChallenge ? "WEB_CHALLENGE" : nil,
+            layer: "L2"
         )
-        if let idx = newChecks.firstIndex(where: { $0.checkId == "claude_web" || $0.name == "服务: Claude Web" }) {
-            newChecks[idx] = replacement
+        if let idx = newChecks.firstIndex(where: { $0.checkId == "claude_web_safari" }) {
+            newChecks[idx] = safariCheck
+        } else if let curlIdx = newChecks.firstIndex(where: { $0.checkId == "claude_web" || $0.name == "服务: Claude Web" }) {
+            newChecks.insert(safariCheck, at: curlIdx + 1)
         } else {
-            newChecks.append(replacement)
+            newChecks.append(safariCheck)
         }
-        let penaltySum = newChecks.reduce(0) { $0 + $1.penalty }
-        let newScore = max(0, min(100, 100 - penaltySum))
-        let hasCritical = newChecks.contains { $0.critical && $0.status == "fail" }
-        let (newVerdict, newLabel): (String, String)
-        if hasCritical || newScore < 55 {
-            newVerdict = "FAIL"
-            newLabel = "不推荐用于主力账号（存在高危风险或服务受限）"
-        } else if newScore < 80 {
-            newVerdict = "WARN"
-            newLabel = "可用，但建议留意风控/考虑更干净节点"
-        } else {
-            newVerdict = "PASS"
-            newLabel = "推荐用于 Codex / Claude / Antigravity 等 Agent 服务"
+
+        // 同步更新 Claude 服务卡片（综合 curl + Safari 双证据，不覆盖 API 自身的 warn/fail）
+        let claudeAPICheck = report.checks.first { $0.checkId == "claude_api" }
+        var newServices = report.services
+        if var svcs = newServices, let sIdx = svcs.firstIndex(where: { $0.id == "claude" }) {
+            let old = svcs[sIdx]
+            let newSvcStatus: String
+            let newSvcDetail: String
+            var newLayer = old.layer
+            var newReasonCodes = old.reasonCodes
+            let latencyPrefix = old.latencyMs.map { "\($0)ms · " } ?? ""
+            if claudeAPICheck?.status == "fail" || (old.status == "fail" && (old.detail == "API 受阻" || old.detail == l10n.agentAPIBlocked)) {
+                newSvcStatus = "fail"
+                newSvcDetail = old.detail
+            } else if probe.status == "fail" {
+                newSvcStatus = "fail"
+                newSvcDetail = l10n.agentSafariBlocked
+                newLayer = "L2"
+            } else if safariIsChallenge {
+                newSvcStatus = "warn"
+                newSvcDetail = "\(latencyPrefix)\(l10n.agentWebVerify)"
+                newLayer = "L2"
+                if !newReasonCodes.contains("WEB_CHALLENGE") {
+                    newReasonCodes.append("WEB_CHALLENGE")
+                }
+            } else if probe.status == "pass" {
+                newReasonCodes.removeAll { $0 == "WEB_CHALLENGE" }
+                if claudeAPICheck?.status == "warn" {
+                    newSvcStatus = "warn"
+                    newSvcDetail = old.latencyMs.map { "\($0)ms" } ?? l10n.agentSlow
+                } else if claudeAPICheck?.status == "unknown" || claudeAPICheck == nil {
+                    newSvcStatus = "unknown"
+                    newSvcDetail = l10n.agentUnknown
+                } else {
+                    newSvcStatus = "pass"
+                    newSvcDetail = old.latencyMs.map { "\($0)ms" } ?? l10n.agentOK
+                }
+            } else {
+                newSvcStatus = old.status
+                newSvcDetail = old.detail
+            }
+            svcs[sIdx] = ServiceReport(
+                id: old.id, title: old.title, status: newSvcStatus,
+                layer: newLayer, latencyMs: old.latencyMs, reasonCodes: newReasonCodes,
+                detail: newSvcDetail, target: old.target
+            )
+            newServices = svcs
         }
-        var updatedRecs = report.recommendations.filter { !$0.contains("curl 指纹") }
-        if probe.status == "warn" && probe.summary.contains("人机验证") {
-            updatedRecs.insert("真实 Safari 内核访问 claude.ai 触发了人机验证，如频繁弹盾建议更换节点。", at: 0)
+
+        var updatedRecs = report.recommendations
+        let challengeRec = "真实 Safari 内核访问 claude.ai 触发了人机验证，如频繁弹盾建议更换节点。"
+        let failRec = "真实 Safari 内核访问 claude.ai 失败或被拦截，请检查节点地区与连通性。"
+        if safariIsChallenge {
+            updatedRecs.removeAll { $0 == challengeRec }
+            updatedRecs.insert(challengeRec, at: 0)
+        } else if probe.status == "pass" {
+            updatedRecs = updatedRecs.filter { !$0.contains("curl 指纹") }
         } else if probe.status == "fail" {
-            updatedRecs.insert("真实 Safari 内核访问 claude.ai 失败或被拦截，请检查节点地区与连通性。", at: 0)
+            updatedRecs.removeAll { $0 == failRec }
+            updatedRecs.insert(failRec, at: 0)
         }
         return PurityReport(
             proxyUsed: report.proxyUsed,
             proxySource: report.proxySource,
+            schemaVersion: report.schemaVersion,
+            scoringVersion: report.scoringVersion,
+            assessmentMode: report.assessmentMode,
             ipv4: report.ipv4,
             country: report.country,
             region: report.region,
@@ -308,9 +366,13 @@ final class CheckerService: ObservableObject {
             timezone: report.timezone,
             ipv6: report.ipv6,
             ipv6Country: report.ipv6Country,
-            score: newScore,
-            verdict: newVerdict,
-            verdictLabel: newLabel,
+            score: report.score,
+            verdict: report.verdict,
+            verdictLabel: report.verdictLabel,
+            reasonCodes: report.reasonCodes,
+            dimensions: report.dimensions,
+            services: newServices,
+            coverage: report.coverage,
             checks: newChecks,
             recommendations: updatedRecs,
             manualLinks: report.manualLinks,

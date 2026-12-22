@@ -23,26 +23,28 @@
 - **测试方法**：强制 IPv4（`curl -4`）依次请求主源 `https://ipinfo.io/json`、HTTPS 兜底源 `https://ipwho.is/`、分类补充源 `http://ip-api.com/json` 以及纯 IP 兜底源 `https://api.ipify.org?format=json`，获取真实出口 IP、国家码、城市、ASN、组织名称与时区。
 - **判断依据**：
   - 主流支持地区（`US`、`JP`、`SG`、`GB`、`DE`、`NL`、`CA`、`AU`、`KR`、`TW`、`FR`）判 `[PASS]`；
-  - 常见受限地区（`CN`、`HK`、`MO`、`RU`、`BY`、`IR`、`KP`、`SY`、`CU`、`VE`）判 `[FAIL]`（关键项，扣 40 分，直接决定总评为 `FAIL`）；
+  - 常见受限地区（`CN`、`HK`、`MO`、`RU`、`BY`、`IR`、`KP`、`SY`、`CU`、`VE`）：若由 **HTTPS 源** 确认则判 `[FAIL]`（关键项，扣 40 分，`COUNTRY_RESTRICTED`）；若仅由 **明文 HTTP 源**（如 `ip-api.com`）报告则降权为 `[WARN]`（扣 15 分，非关键项，`COUNTRY_UNVERIFIED_HTTP`），不单独判 `FAIL`；
+  - 多源返回不同 IP 或不同国家时，禁止跨 IP 合并属性并标记冲突（`IP_SOURCE_MISMATCH`）；
   - 其余非主流地区判 `[WARN]`（扣 6 分，提醒人工确认目标平台支持列表）；
-  - 若所有 IP 查询源均失败：若**至少 1 个 AI 服务可达**（多为共享 IP 触发查询接口 `429` 限流），判 `[WARN]`（扣 15 分，非关键项）并附各源报错详情；若**全部 AI 服务也不可达**，判 `[FAIL]`（关键项，扣 40 分）。
+  - 若所有 IP 查询源均失败：若**至少 1 个 AI 服务可达**（多为共享 IP 触发查询接口 `429` 限流），判 `[WARN]`（非关键项，`IPV4_UNAVAILABLE`，总评 `UNKNOWN`）并附各源报错详情；若**全部 AI 服务也不可达**，判 `[FAIL]`（关键项，扣 40 分）。
 - **为什么有效**：即使你的 IP 干净、延迟极低，只要出口落在 `HK` 等受限地区，OpenAI / Claude 等服务仍会直接拦截或超时（实测中 HK 节点即为 `10/100 FAIL`）。
 
 ### 2. IP 类型判定（住宅/ISP vs 机房 IDC vs Proxy/VPN）
 - **测试方法**：交叉 `ip-api.com` 的 `hosting` / `proxy` / `mobile` 字段与 ASN/ISP 关键词表（AWS、Oracle、Akamai/Linode、G-Core Labs、Cloudflare、DigitalOcean、Vultr 等）。
-- **判断依据**：
+- **判断依据（v2.0 轻权重静态属性，适配代理用户定位）**：
   - `isp/residential` / `mobile`：`[PASS]`（0 扣分）
-  - `hosting`（机房/云厂商段）：`[WARN]`（扣 15 分）
-  - `proxy/vpn`（被公共库直接标为代理/VPN）：`[FAIL]`（扣 20 分，非关键项；若其余项全满分则仍为 `80/100 PASS`，请结合自身主力号风控容忍度权衡）
-  - `unknown`（未能识别）：`[WARN]`（扣 5 分）
+  - `hosting`（机房/云厂商段）：`[WARN]`（信誉维度内扣 8 分，`HOSTING_NETWORK`）
+  - `proxy/vpn`（被公共库标为代理/VPN）：`[WARN]`（信誉维度内扣 12 分，`PROXY_TAGGED`）
+  - `unknown`（未能识别）：`[UNKNOWN]`（0 扣分，标注 `ASN_UNKNOWN`）
 - **为什么有效**：AI 平台对“大量未知用户共用同一云厂商或 WARP 出口”最为敏感。公共库标为 `proxy/vpn` 的 IP 通常同时出现在商业风控情报里。
 
 ### 3. IPv6 泄漏检测
 - **测试方法**：强制 IPv6（`curl -6`）请求 `https://ipinfo.io/json`（超时 4s）。
-- **判断依据**：
+- **判断依据（v2.0）**：
   - 无 IPv6 出口 → `[PASS]`（无泄漏风险）；
   - 有 IPv6 且与 IPv4 国家一致 → `[PASS]`；
-  - 有 IPv6 且与 IPv4 **国家不一致** → `[FAIL]`（关键项，扣 25 分，直接 `FAIL`）。
+  - 有 IPv6 但国家信息缺失 → `[UNKNOWN]`（`IPV6_UNVERIFIED`，不误判为一致）；
+  - 有 IPv6 且与 IPv4 **国家不一致** → `[WARN]`（扣 15 分，非关键项，`IPV6_COUNTRY_MISMATCH`）。
 - **为什么有效**：不少代理客户端只接管了 IPv4，浏览器或 CLI 却优先走了本地直连的 IPv6，导致目标平台直接看到你的真实地区，造成“明明开了代理还是被判地区不符”。
 
 ### 4. 目标 AI Agent 服务并发探测（无需 API Key）
@@ -62,25 +64,36 @@
 
 - **为什么不带 Key 返回 `401/404/405` 也算 PASS？**  
   因为这些状态码证明你的 TCP/TLS/代理/地区**已经成功穿过平台边缘防火墙到达业务鉴权层**；如果被地区限制、代理丢包、TLS 重置或 Cloudflare 拦截，你根本拿不到业务层的 `401/405`，而是会收到超时、`TLS connect error`、`403` 或 `cf-mitigated: challenge`。
-- **延迟与异常状态码**：API 探测 `>= 2.5s` 或 Web 探测 `>= 3s` 判 `[WARN]`（扣 3 分）；其余非预期状态码判 `[WARN]`（扣 4 分）。
+- **延迟、限流与异常状态码**：API 探测 `>= 2.5s` 或 Web 探测 `>= 3s` 判 `[WARN]`（扣 3 分，`SLOW_RESPONSE`）；`HTTP 429` 判 `[WARN]`（扣 4 分，`SERVICE_RATE_LIMITED`，不降低 IP 信誉）；`HTTP 5xx` 判 `[WARN]`（扣 4 分，`SERVICE_UNAVAILABLE`，不降低 IP 信誉）；其余非预期状态码判 `[WARN]`（扣 4 分，`PROBE_ERROR`）。
+- **服务分层（L1 / L2 / L3）**：当前工具仅验证 **L1 网络可达性** 与已取得证据的 **L2 访问限制/质询**，不验证 L3 账号登录权限与实际模型推理调用（如 Antigravity `404` 明确标注“仅网关可达，未验证地区/账号资格”）。
 - **Cloudflare 质询识别（已针对 `curl` 指纹做降权优化）**：检测响应头 `cf-mitigated: challenge` 及页面特征（如 `Just a moment...`、`challenge-platform`）。
   - **默认 `curl` 模式下**：由于 `claude.ai` 等站点对非浏览器 TLS/HTTP2 指纹（JA3/JA4）极其敏感，连干净出口也经常触发质询。因此工具将其判定为 **`[WARN]`（仅扣 2 分）**，明确标注 `[curl 指纹]`，避免“假阳性固定扣分”掩盖节点本身 API 表现优异的事实。
   - **可选 `curl_cffi` 浏览器 TLS 指纹模式下**（用户按需 `pip install curl_cffi`，非强制依赖）：若模拟浏览器 TLS 指纹后仍触发 Cloudflare 质询，则判定为 **`[FAIL]`（扣 10 分）**。
   - **真实拦截不受影响**：超时、`TLS connect error`、非 Cloudflare 质询的 `403` / `451` / `unsupported_country` 在任何模式下都保持 **`[FAIL]`**。
-  - **macOS 菜单栏 App 增强**：`IPPurityBar` 会额外使用临时 `WKWebView`（Safari 内核，`.nonPersistent()`）对 `claude.ai` 做只读探测并覆盖 `Claude Web` 评分（正常 `0`、触发人机验证 `[WARN] -8`、地区/策略拦截 `[FAIL] -12`、超时/连接失败 `[FAIL] -6`、页面脚本读取异常 `[WARN] 0` 避免误判通过）；在 macOS 13 或自定义代理协议/格式无法解析（如缺端口、非 `http/https/socks5`）时自动跳过该覆盖，避免直连结果误判。
+  - **macOS 菜单栏 App 增强**：`IPPurityBar` 会额外使用临时 `WKWebView`（Safari 内核，`.nonPersistent()`）对 `claude.ai` 做只读探测，并**同时保留 `curl` 与 `WKWebView` 双证据**（不删除原有 `claude_web` 检测项，也不粗暴覆盖 `claude_api` 自身的 `warn`/`fail`）；在 macOS 13 或自定义代理协议/格式无法解析（如缺端口、非 `http/https/socks5`）时自动跳过 `WKWebView` 探测，避免直连结果误判。
 
 ### 5. 可选第三方风险库（AbuseIPDB / Scamalytics / IPQS）
 - 详见 [api-keys.md](api-keys.md)。配置后自动扣分，未配置则 `[SKIP]` 并生成含当前 IP 的直达网页链接。
 
 ---
 
-## 三、综合评分与结论阈值
+## 三、v2.0 四维综合评分与结论阈值
 
-从满分 **100** 开始累加扣分：
+评分引擎输出 `schema_version: 2` / `scoring_version: "2.0"`，将检测划分为四个独立维度，**任一维度不可计算时不重分配权重**（总分输出 `null`）：
 
-- **`PASS`（80–100 且无关键项失败）**：推荐用于 Codex / Claude / Antigravity 等 Agent 服务。
-- **`WARN`（55–79 且无关键项失败）**：可用，但通常存在机房 IP、高延迟或网页端弹盾，建议留意风控或挑选更干净节点。
-- **`FAIL`（< 55 或命中任一关键项失败）**：不推荐用于主力账号。关键项包括：无法获取出口、位于受限地区、IPv6 地区泄漏、`openai_api`/`claude_api` 断连或 403/451 拦截。
+| 维度 | 初始权重 | PASS 最低门槛 | 说明 |
+| :--- | :---: | :---: | :--- |
+| `reputation`（IP 信誉） | 35% | 70 | 静态网络属性 + 去重组合的风险库情报（`top + 0.25 * second`，上限 45） |
+| `services`（服务可达） | 35% | 80 | 仅统计 `--services` 目标服务，共享端点（如 `google_oauth`）不重复计分 |
+| `network`（网络质量） | 15% | 60 | 仅基于有效 API 延迟与超时，不虚构丢包率/稳定性 |
+| `consistency`（出口一致） | 15% | 80 | 多源 IP/国家冲突与 IPv4/IPv6 一致性 |
+
+评估模式（`assessment_mode`）：`basic`（未配置可选风险库，本身不触发 `WARN`）、`enriched`（已配置且全部成功）、`partial`（已配置但部分查询失败/数据异常，限制推荐结论为 `WARN`）。
+
+- **`PASS`（退出码 `0`）**：必要证据完整、综合分 ≥ 80、全部适用维度达标、无关键失败与重要警告。
+- **`WARN`（退出码 `0`）**：综合分 55–79，或任一适用维度低于门槛、`assessment_mode == "partial"`、存在重要提示。
+- **`FAIL`（退出码 `2`）**：命中已确认关键失败（保留原始综合分，不强压至 54），或证据充分且综合分 < 55。关键失败仅针对当前 `--services` 所选的目标服务及 HTTPS 确认的受限地区。
+- **`UNKNOWN`（退出码 `3`）**：缺少必要证据（有效 IPv4 / 国家 / 目标核心 API）且无已确认关键失败。
 
 ---
 

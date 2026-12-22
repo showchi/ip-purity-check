@@ -1,6 +1,6 @@
 # IP Purity Check (`ip-purity-check`)
 
-零第三方依赖（仅使用 Python 3 标准库，优先复用系统 `curl`）的快速体检 CLI，专门检查当前代理出口是否适合 **Codex / OpenAI、Claude / Anthropic、Antigravity / Google** 等 AI Agent 服务，并直接给出 `PASS` / `WARN` / `FAIL` 结论。
+零第三方依赖（仅使用 Python 3 标准库，优先复用系统 `curl`）的快速体检 CLI，基于 **v2.0 四维评分引擎** 检查当前代理出口是否适合 **Codex / OpenAI、Claude / Anthropic、Gemini / Antigravity** 等 AI Agent 服务，并直接给出 `PASS` / `WARN` / `FAIL` / `UNKNOWN` 结论。
 
 ## 文档导航
 
@@ -36,15 +36,16 @@ ip-purity-check
 ip-purity-check --proxy http://127.0.0.1:7890
 ip-purity-check --proxy socks5h://127.0.0.1:1080
 
-# 3. 强制直连对比 / JSON 输出 / 查看版本 / 调整超时 / 禁用颜色
+# 3. 强制直连对比 / 指定目标服务 / JSON 输出 / 查看版本 / 调整超时 / 禁用颜色
 ip-purity-check --direct
+ip-purity-check --services codex,claude
 ip-purity-check --json
 ip-purity-check --version
 ip-purity-check --timeout 5
 ip-purity-check --no-color
 ```
 
-退出码：`PASS` / `WARN` 返回 `0`，`FAIL` 返回 `2`。
+退出码：`PASS` / `WARN` 返回 `0`，`FAIL` 返回 `2`，`UNKNOWN`（必要证据不足）返回 `3`。
 
 ## 可选：接入真实欺诈分 API
 
@@ -58,11 +59,14 @@ export IPQS_API_KEY="你的_key"
 ip-purity-check
 ```
 
-## 结论说明
+## 结论说明（评分引擎 v2.0 / `schema_version: 2`）
 
-- **PASS（80–100 分，无关键项失败）**：推荐用于 Codex / Claude / Antigravity 等 Agent 服务。
-- **WARN（55–79 分，无关键项失败）**：可用，但建议留意风控/弹盾频率或考虑更干净的固定节点。
-- **FAIL（< 55 分或命中关键项失败）**：不推荐用于主力账号（如受限地区、IPv6 泄漏、核心 API 断连）。
+综合评分由四个维度加权计算（`IP信誉 35%` / `服务可达 35%` / `网络质量 15%` / `出口一致 15%`），**不重分配缺失权重**，并叠加维度最低门槛（`70 / 80 / 60 / 80`）：
+
+- **PASS（80–100 分，全部适用维度达标、无关键项失败与重要警告）**：推荐用于所选 AI Agent 服务（仅覆盖网络层与已验证风控信号）。
+- **WARN（55–79 分，或任一维度未达门槛/部分风险情报缺失/存在重要提示）**：可用，但建议留意风控或考虑更干净节点。
+- **FAIL（命中已确认关键失败，或证据充分且 < 55 分）**：不推荐用于所选目标服务（关键失败保留原始综合分）。
+- **UNKNOWN（必要证据不足且无已确认关键失败）**：暂无法给出确定性结论，`score` 为 `null`，退出码为 `3`。
 
 ## 运行测试
 

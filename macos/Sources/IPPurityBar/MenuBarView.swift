@@ -46,6 +46,9 @@ struct MenuBarView: View {
 
             if let report = service.report {
                 summaryCard(report)
+                if let dims = report.dimensions, !dims.isEmpty {
+                    dimensionsRow(dims)
+                }
                 agentStatusGrid(report)
                 detailsToggleRow(report)
 
@@ -241,7 +244,7 @@ struct MenuBarView: View {
             Spacer()
 
             if let report = service.report {
-                Text("\(report.score)")
+                Text(report.score.map(String.init) ?? "—")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
                     .foregroundStyle(service.statusColor)
             }
@@ -303,6 +306,38 @@ struct MenuBarView: View {
         .padding(10)
         .background(Color.primary.opacity(0.05))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func dimensionsRow(_ dims: [String: DimensionScore]) -> some View {
+        let items: [(String, String, String)] = [
+            ("reputation", l.dimRep, "35%"),
+            ("services", l.dimSvc, "35%"),
+            ("network", l.dimNet, "15%"),
+            ("consistency", l.dimCon, "15%"),
+        ]
+        return HStack(spacing: 6) {
+            ForEach(items, id: \.0) { key, label, weight in
+                let dim = dims[key]
+                let dimColor = color(for: dim?.status ?? "unknown")
+                VStack(spacing: 2) {
+                    Text(dim?.score.map(String.init) ?? "—")
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundStyle(dimColor)
+                    Text("\(label) \(weight)")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(dimColor.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(dimColor.opacity(0.20), lineWidth: 0.5)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+        }
     }
 
     private func agentStatusGrid(_ report: PurityReport) -> some View {
@@ -399,8 +434,8 @@ struct MenuBarView: View {
                                 .font(.caption.weight(.medium))
                                 .lineLimit(1)
                             Spacer(minLength: 4)
-                            if item.penalty > 0 {
-                                Text("-\(item.penalty)")
+                            if let pen = item.penalty, pen > 0 {
+                                Text("-\(pen)")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -459,7 +494,7 @@ struct MenuBarView: View {
                     Text(snap.asn.isEmpty ? snap.country : snap.asn)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text("\(snap.score)")
+                    Text(snap.score.map(String.init) ?? "—")
                         .font(.caption2.bold().monospacedDigit())
                         .foregroundStyle(color(for: snap.verdict.lowercased()))
                 }

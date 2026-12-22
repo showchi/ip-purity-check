@@ -78,11 +78,14 @@ class TestClassificationAndScoring(unittest.TestCase):
         self.assertEqual(ipc.evaluate_ipv6_leak("US", "", "").status, "pass")
         self.assertEqual(ipc.evaluate_ipv6_leak("US", "2001:db8::1", "US").status, "pass")
         missing_country = ipc.evaluate_ipv6_leak("US", "2001:db8::1", "")
-        self.assertEqual(missing_country.status, "warn")
+        self.assertEqual(missing_country.status, "unknown")
+        self.assertEqual(missing_country.reason_code, "IPV6_UNVERIFIED")
         self.assertIn("无法确认", missing_country.summary)
         leak = ipc.evaluate_ipv6_leak("US", "240e::1", "CN")
-        self.assertEqual(leak.status, "fail")
-        self.assertTrue(leak.critical)
+        self.assertEqual(leak.status, "warn")
+        self.assertEqual(leak.penalty, 15)
+        self.assertEqual(leak.reason_code, "IPV6_COUNTRY_MISMATCH")
+        self.assertFalse(leak.critical)
 
     def test_antigravity_404_label_states_gateway_only(self) -> None:
         probe = {"id": "antigravity_api", "name": "Antigravity API", "url": "https://cloudcode-pa.googleapis.com/", "kind": "api"}
@@ -151,9 +154,12 @@ class TestClassificationAndScoring(unittest.TestCase):
         self.assertEqual(verdict, "FAIL")
 
     def test_build_recommendations_when_ipv4_missing(self) -> None:
-        report = ipc.Report(proxy_used="none", proxy_source="system/TUN", score=0, verdict="FAIL")
+        report = ipc.Report(
+            proxy_used="none", proxy_source="system/TUN",
+            score=None, verdict="UNKNOWN", reason_codes=["IPV4_UNAVAILABLE"],
+        )
         recs = ipc.build_recommendations(report)
-        self.assertTrue(any("未能获取 IPv4" in r for r in recs))
+        self.assertTrue(any("未能获取有效 IPv4" in r for r in recs))
         self.assertFalse(any("当前出口表现良好" in r for r in recs))
 
     @patch("ip_purity_check.cli.check_ipqs")
@@ -183,18 +189,27 @@ class TestClassificationAndScoring(unittest.TestCase):
             "mobile": False,
         }
         mock_v6.return_value = ("", "")
-        mock_abuse.return_value = ipc.CheckResult("AbuseIPDB 滥用库", "pass", "干净")
-        mock_ipqs.return_value = ipc.CheckResult("IPQualityScore 欺诈分", "skip", "未配置")
+        mock_abuse.return_value = ipc.CheckResult("AbuseIPDB 滥用库", "pass", "干净", id="abuseipdb", layer="reputation")
+        mock_ipqs.return_value = ipc.CheckResult("IPQualityScore 欺诈分", "skip", "未配置", id="ipqs", layer="reputation")
         mock_http.return_value = ipc.HttpResponse(ok=True, status=200, latency_ms=220)
 
         report = ipc.run_all_checks("http://127.0.0.1:7890", "cli (--proxy)", False, 5.0)
+        self.assertEqual(report.schema_version, 2)
+        self.assertEqual(report.scoring_version, "2.0")
+        self.assertEqual(report.assessment_mode, "enriched")
         self.assertEqual(report.verdict, "PASS")
         self.assertEqual(report.score, 100)
+        self.assertEqual(set(report.dimensions.keys()), {"reputation", "services", "network", "consistency"})
+        self.assertEqual(len(report.services), 4)
+        self.assertTrue(all(s.status == "pass" and s.target for s in report.services))
+        self.assertEqual(report.coverage.core_passed, report.coverage.core_total)
         self.assertTrue(any("scamalytics.com/ip/203.0.113.10" in x["url"] for x in report.manual_links))
 
         text = ipc.format_report(report, use_color=False)
         self.assertIn("203.0.113.10", text)
         self.assertIn("PASS", text)
+        self.assertIn("四维评分", text)
+        self.assertIn("检测覆盖", text)
         self.assertTrue(json.dumps(ipc.asdict(report), ensure_ascii=False))
 
     @patch("ip_purity_check.cli.http_get")
@@ -245,6 +260,8 @@ class TestClassificationAndScoring(unittest.TestCase):
         ip_check = report.checks[0]
         self.assertEqual(ip_check.status, "warn")
         self.assertFalse(ip_check.critical)
+        self.assertEqual(report.verdict, "UNKNOWN")
+        self.assertIsNone(report.score)
         self.assertIn("限流", ip_check.summary)
         self.assertIn("ipinfo.io: HTTP 429", ip_check.details)
 
@@ -289,7 +306,16 @@ class TestClassificationAndScoring(unittest.TestCase):
                 body=json.dumps({"data": {"abuseConfidenceScore": None, "totalReports": "bad"}}),
             )
             r_bad_num = ipc.check_abuseipdb("203.0.113.10", "", False, 5.0)
-            self.assertEqual(r_bad_num.status, "pass")
+            self.assertEqual(r_bad_num.status, "unknown")
+            self.assertEqual(r_bad_num.reason_code, "DATA_QUALITY")
+
+            mock_http.return_value = ipc.HttpResponse(
+                ok=True, status=200,
+                body=json.dumps({"data": {"abuseConfidenceScore": 150, "totalReports": 1}}),
+            )
+            r_oor = ipc.check_abuseipdb("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_oor.status, "unknown")
+            self.assertEqual(r_oor.reason_code, "DATA_QUALITY")
 
     @patch("ip_purity_check.cli.http_get")
     def test_check_ipqs_safe_int(self, mock_http) -> None:
@@ -299,8 +325,8 @@ class TestClassificationAndScoring(unittest.TestCase):
                 body=json.dumps({"success": True, "fraud_score": None, "proxy": False}),
             )
             res = ipc.check_ipqs("203.0.113.10", "", False, 5.0)
-            self.assertEqual(res.status, "pass")
-            self.assertIn("0/100", res.summary)
+            self.assertEqual(res.status, "unknown")
+            self.assertEqual(res.reason_code, "DATA_QUALITY")
 
     @patch("ip_purity_check.cli.shutil.which", return_value="/usr/bin/curl")
     @patch("ip_purity_check.cli.subprocess.run")
@@ -344,10 +370,11 @@ class TestClassificationAndScoring(unittest.TestCase):
             ipv4="1.2.3.4",
             country="US",
             ip_type="isp/residential",
-            checks=[ipc.CheckResult("服务: OpenAI API", "fail", "触发 Cloudflare 人机验证", details="目标站点在 API 探测中直接触发了 Cloudflare 质询")],
+            reason_codes=["API_CHALLENGE"],
+            checks=[ipc.CheckResult("服务: OpenAI API", "fail", "触发 Cloudflare 人机验证", id="openai_api", reason_code="API_CHALLENGE")],
         )
         recs = ipc.build_recommendations(report)
-        self.assertFalse(any("模拟浏览器 TLS 指纹" in r for r in recs))
+        self.assertFalse(any("curl 指纹" in r for r in recs))
         self.assertTrue(any("直接触发了 Cloudflare 质询" in r for r in recs))
 
     @patch("ip_purity_check.cli.http_get")
@@ -376,14 +403,15 @@ class TestClassificationAndScoring(unittest.TestCase):
             )
             r_high = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
             self.assertEqual(r_high.status, "fail")
-            self.assertEqual(r_high.penalty, 20)
+            self.assertEqual(r_high.penalty, 25)
 
             mock_http.return_value = ipc.HttpResponse(
                 ok=True, status=200,
                 body=json.dumps({"score": "not-a-number", "risk": "low"}),
             )
             r_bad = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
-            self.assertEqual(r_bad.status, "warn")
+            self.assertEqual(r_bad.status, "unknown")
+            self.assertEqual(r_bad.reason_code, "DATA_QUALITY")
             self.assertIn("非数字", r_bad.summary)
 
             mock_http.return_value = ipc.HttpResponse(
@@ -391,7 +419,8 @@ class TestClassificationAndScoring(unittest.TestCase):
                 body=json.dumps({"score": 120, "risk": "low"}),
             )
             r_range = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
-            self.assertEqual(r_range.status, "warn")
+            self.assertEqual(r_range.status, "unknown")
+            self.assertEqual(r_range.reason_code, "DATA_QUALITY")
             self.assertIn("超出范围", r_range.summary)
 
         with patch.dict(os.environ, {"SCAMALYTICS_API_URL": "http://insecure.example/v3/u", "SCAMALYTICS_API_KEY": "k"}, clear=False):
@@ -403,6 +432,278 @@ class TestClassificationAndScoring(unittest.TestCase):
             r_qs = ipc.check_scamalytics("203.0.113.10", "", False, 5.0)
             self.assertEqual(r_qs.status, "warn")
             self.assertIn("查询参数", r_qs.summary)
+
+
+class TestScoringV2(unittest.TestCase):
+    def _base_checks(self) -> dict[str, ipc.CheckResult]:
+        return {
+            "openai_api": ipc.CheckResult("OpenAI API", "pass", "ok", id="openai_api", latency_ms=200, layer="L1"),
+            "openai_web": ipc.CheckResult("ChatGPT Web", "pass", "ok", id="openai_web", latency_ms=300, layer="L1"),
+            "claude_api": ipc.CheckResult("Claude API", "pass", "ok", id="claude_api", latency_ms=220, layer="L1"),
+            "claude_web": ipc.CheckResult("Claude Web", "pass", "ok", id="claude_web", latency_ms=310, layer="L1"),
+            "google_gemini_api": ipc.CheckResult("Gemini API", "pass", "ok", id="google_gemini_api", latency_ms=240, layer="L1"),
+            "google_oauth": ipc.CheckResult("Google OAuth", "pass", "ok", id="google_oauth", latency_ms=280, layer="L1"),
+            "antigravity_api": ipc.CheckResult("Antigravity API", "pass", "ok", id="antigravity_api", latency_ms=250, layer="L1"),
+            "antigravity_daily": ipc.CheckResult("Antigravity Daily", "pass", "ok", id="antigravity_daily", latency_ms=260, layer="L1"),
+            "ipv6_leak": ipc.CheckResult("IPv6", "pass", "ok", id="ipv6_leak", layer="egress"),
+        }
+
+    def test_assessment_mode_basic_enriched_partial(self) -> None:
+        from ip_purity_check.scoring import score_reputation
+
+        dim_basic, mode_basic, _ = score_reputation("isp/residential", {})
+        self.assertEqual(mode_basic, "basic")
+        self.assertEqual(dim_basic.score, 100)
+        self.assertEqual(dim_basic.status, "pass")
+        self.assertIn("REPUTATION_UNCONFIGURED", dim_basic.reason_codes)
+
+        dim_enriched, mode_enriched, _ = score_reputation("isp/residential", {
+            "abuseipdb": ipc.CheckResult("AbuseIPDB", "pass", "干净", id="abuseipdb"),
+        })
+        self.assertEqual(mode_enriched, "enriched")
+        self.assertEqual(dim_enriched.score, 100)
+        self.assertEqual(dim_enriched.status, "pass")
+
+        # 已配置但失败 -> partial，不重新分配权重且降级为 warn
+        dim_partial, mode_partial, _ = score_reputation("isp/residential", {
+            "abuseipdb": ipc.CheckResult("AbuseIPDB", "warn", "网络请求失败 (timeout)", id="abuseipdb", reason_code="DATA_QUALITY"),
+        })
+        self.assertEqual(mode_partial, "partial")
+        self.assertEqual(dim_partial.status, "warn")
+        self.assertIn("REPUTATION_PARTIAL", dim_partial.reason_codes)
+
+    def test_no_weight_redistribution_when_dimension_missing(self) -> None:
+        from ip_purity_check.models import DimensionScore
+        from ip_purity_check.scoring import compute_weighted_overall_score
+
+        dims = {
+            "reputation": DimensionScore(score=None, status="unknown", evidence_level="none"),
+            "services": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "network": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "consistency": DimensionScore(score=100, status="pass", evidence_level="full"),
+        }
+        self.assertIsNone(compute_weighted_overall_score(dims))
+
+    def test_dimension_threshold_caps_verdict_at_warn(self) -> None:
+        from ip_purity_check.models import DimensionScore
+        from ip_purity_check.policy import decide_overall_verdict
+        from ip_purity_check.scoring import compute_weighted_overall_score
+
+        dims = {
+            "reputation": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "services": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "network": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "consistency": DimensionScore(score=50, status="fail", evidence_level="full"),
+        }
+        overall = compute_weighted_overall_score(dims)
+        self.assertEqual(overall, 92)
+        verdict, _, _, _ = decide_overall_verdict(
+            overall, dims, list(self._base_checks().values()), "enriched", "203.0.113.10", "US",
+        )
+        self.assertEqual(verdict, "WARN")
+
+    def test_critical_fail_retains_raw_overall_score(self) -> None:
+        from ip_purity_check.models import DimensionScore
+        from ip_purity_check.policy import decide_overall_verdict
+
+        checks = list(self._base_checks().values())
+        checks[0] = ipc.CheckResult(
+            "OpenAI API", "fail", "HTTP 403 被拦截", penalty=12, critical=True,
+            id="openai_api", reason_code="API_ACCESS_DENIED", latency_ms=200, layer="L2",
+        )
+        dims = {
+            "reputation": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "services": DimensionScore(score=88, status="pass", evidence_level="full"),
+            "network": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "consistency": DimensionScore(score=100, status="pass", evidence_level="full"),
+        }
+        verdict, _, _, _ = decide_overall_verdict(96, dims, checks, "enriched", "203.0.113.10", "US")
+        self.assertEqual(verdict, "FAIL")
+
+    def test_http_429_and_503_attribution(self) -> None:
+        probe = {"id": "openai_api", "name": "OpenAI / Codex API", "url": "https://api.openai.com/v1/models", "kind": "api"}
+        r_429 = ipc.evaluate_service_probe(probe, ipc.HttpResponse(ok=True, status=429, latency_ms=200))
+        self.assertEqual(r_429.status, "warn")
+        self.assertEqual(r_429.reason_code, "SERVICE_RATE_LIMITED")
+        self.assertFalse(r_429.critical)
+
+        r_503 = ipc.evaluate_service_probe(probe, ipc.HttpResponse(ok=True, status=503, latency_ms=200))
+        self.assertEqual(r_503.status, "warn")
+        self.assertEqual(r_503.reason_code, "SERVICE_UNAVAILABLE")
+        self.assertFalse(r_503.critical)
+
+    @patch("ip_purity_check.cli.http_get")
+    def test_check_ipqs_v2_thresholds_and_range_guard(self, mock_http) -> None:
+        with patch.dict(os.environ, {"IPQS_API_KEY": "dummy"}, clear=False):
+            mock_http.return_value = ipc.HttpResponse(
+                ok=True, status=200, body=json.dumps({"success": True, "fraud_score": 75}),
+            )
+            r_75 = ipc.check_ipqs("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_75.status, "warn")
+            self.assertEqual(r_75.penalty, 6)
+
+            mock_http.return_value = ipc.HttpResponse(
+                ok=True, status=200, body=json.dumps({"success": True, "fraud_score": 86}),
+            )
+            r_86 = ipc.check_ipqs("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_86.status, "warn")
+            self.assertEqual(r_86.penalty, 12)
+
+            mock_http.return_value = ipc.HttpResponse(
+                ok=True, status=200, body=json.dumps({"success": True, "fraud_score": 92}),
+            )
+            r_92 = ipc.check_ipqs("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_92.status, "fail")
+            self.assertEqual(r_92.penalty, 25)
+
+            mock_http.return_value = ipc.HttpResponse(
+                ok=True, status=200, body=json.dumps({"success": True, "fraud_score": 150}),
+            )
+            r_oor = ipc.check_ipqs("203.0.113.10", "", False, 5.0)
+            self.assertEqual(r_oor.status, "unknown")
+            self.assertEqual(r_oor.reason_code, "DATA_QUALITY")
+
+    def test_target_services_filter_and_shared_endpoint_dedup(self) -> None:
+        from ip_purity_check.policy import assess_services
+        from ip_purity_check.scoring import score_services
+
+        checks = self._base_checks()
+        checks["claude_api"] = ipc.CheckResult(
+            "Claude API", "fail", "timeout", penalty=10, critical=True,
+            id="claude_api", reason_code="API_TIMEOUT", layer="L1",
+        )
+        # 仅选择 codex，claude 失败不应拉低 services 维度分
+        dim_codex = score_services(checks, target_services=("codex",))
+        self.assertEqual(dim_codex.score, 100)
+        svcs = assess_services(checks, target_services=("codex",))
+        by_id = {s.id: s for s in svcs}
+        self.assertTrue(by_id["codex"].target)
+        self.assertFalse(by_id["claude"].target)
+
+    def test_score_consistency_with_conflicts_and_ipv6(self) -> None:
+        from ip_purity_check.scoring import score_consistency
+
+        ipv6_mismatch = ipc.CheckResult(
+            "IPv6", "warn", "mismatch", penalty=15,
+            id="ipv6_leak", reason_code="IPV6_COUNTRY_MISMATCH", layer="egress",
+        )
+        dim, verified = score_consistency("203.0.113.10", "US", ["IP_SOURCE_MISMATCH"], ipv6_mismatch)
+        self.assertTrue(verified)
+        self.assertEqual(dim.score, 60)
+        self.assertEqual(dim.status, "warn")
+        self.assertIn("IP_SOURCE_MISMATCH", dim.reason_codes)
+        self.assertIn("IPV6_COUNTRY_MISMATCH", dim.reason_codes)
+
+    def test_scoring_invariants_monotonic_and_deduplicated(self) -> None:
+        from ip_purity_check.scoring import score_reputation
+
+        clean, _, _ = score_reputation("isp/residential", {})
+        hosting, _, _ = score_reputation("hosting", {})
+        hosting_plus_rep, _, _ = score_reputation("hosting", {
+            "abuseipdb": ipc.CheckResult("Abuse", "warn", "score 50", penalty=15, id="abuseipdb"),
+        })
+        hosting_plus_two, _, _ = score_reputation("hosting", {
+            "abuseipdb": ipc.CheckResult("Abuse", "fail", "high", penalty=25, id="abuseipdb"),
+            "scamalytics": ipc.CheckResult("Scam", "fail", "high", penalty=20, id="scamalytics"),
+        })
+        self.assertGreaterEqual(clean.score, hosting.score)
+        self.assertGreaterEqual(hosting.score, hosting_plus_rep.score)
+        self.assertGreaterEqual(hosting_plus_rep.score, hosting_plus_two.score)
+        for d in (clean, hosting, hosting_plus_rep, hosting_plus_two):
+            self.assertTrue(0 <= d.score <= 100)
+
+    @patch("ip_purity_check.cli.run_all_checks")
+    def test_cli_exit_code_3_for_unknown(self, mock_run) -> None:
+        mock_run.return_value = ipc.Report(
+            proxy_used="none", proxy_source="system/TUN",
+            score=None, verdict="UNKNOWN", verdict_label="证据不足",
+        )
+        with patch("sys.argv", ["ip-purity-check", "--json"]):
+            with patch("sys.stdout"):
+                code = ipc.main()
+        self.assertEqual(code, 3)
+
+    def test_review_fixes_regression(self) -> None:
+        from ip_purity_check.models import DimensionScore
+        from ip_purity_check.policy import decide_overall_verdict
+        from ip_purity_check.scoring import score_services
+
+        # 1. Web 超时应标记 WEB_TIMEOUT 而非 API_TIMEOUT
+        web_probe = {"id": "claude_web", "name": "Claude Web", "url": "https://claude.ai/", "kind": "web"}
+        r_web_timeout = ipc.evaluate_service_probe(web_probe, ipc.HttpResponse(ok=False, error="timeout"))
+        self.assertEqual(r_web_timeout.reason_code, "WEB_TIMEOUT")
+
+        # 2. 慢响应 warn 应带 SLOW_RESPONSE 并计入 services 维度扣分
+        api_probe = {"id": "openai_api", "name": "OpenAI API", "url": "https://api.openai.com/v1/models", "kind": "api"}
+        r_slow = ipc.evaluate_service_probe(api_probe, ipc.HttpResponse(ok=True, status=401, latency_ms=3000))
+        self.assertEqual(r_slow.status, "warn")
+        self.assertEqual(r_slow.reason_code, "SLOW_RESPONSE")
+        checks_slow = self._base_checks()
+        checks_slow["openai_api"] = r_slow
+        dim_slow = score_services(checks_slow, target_services=("codex",))
+        self.assertEqual(dim_slow.score, 97)
+
+        # 3. 非目标服务的关键失败不得导致所选服务判 FAIL
+        checks_other_fail = list(self._base_checks().values())
+        checks_other_fail[0] = ipc.CheckResult(
+            "OpenAI API", "fail", "timeout", penalty=10, critical=True,
+            id="openai_api", reason_code="API_TIMEOUT", latency_ms=8000, layer="L1",
+        )
+        dims = {
+            "reputation": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "services": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "network": DimensionScore(score=100, status="pass", evidence_level="full"),
+            "consistency": DimensionScore(score=100, status="pass", evidence_level="full"),
+        }
+        verdict, _, _, _ = decide_overall_verdict(
+            100, dims, checks_other_fail, "enriched", "203.0.113.10", "US",
+            target_services=("gemini",),
+        )
+        self.assertEqual(verdict, "PASS")
+
+        # 4. 非法 --services 抛 ValueError
+        with self.assertRaises(ValueError):
+            ipc._parse_target_services("codex,unknown_agent")
+
+        # 5. 明文 HTTP 源报告的国家标记 country_trusted=False
+        info = {
+            "ip": "", "country": "", "region": "", "city": "",
+            "org": "", "isp": "", "asn": "", "timezone": "",
+            "hosting": None, "proxy": None, "mobile": None,
+            "country_trusted": False,
+        }
+        ipc._merge_ipv4_observation(info, "ip-api.com", {"ip": "203.0.113.10", "country": "CN"}, [], [], source_scheme="http")
+        self.assertEqual(info["country"], "CN")
+        self.assertFalse(info["country_trusted"])
+        ipc._merge_ipv4_observation(info, "ipinfo.io", {"ip": "203.0.113.10", "country": "CN"}, [], [], source_scheme="https")
+        self.assertTrue(info["country_trusted"])
+
+        # 6. 非目标服务的 WEB_CHALLENGE / 429 等重要警告不得将所选目标服务压为 WARN
+        from ip_purity_check.policy import assess_services
+        checks_other_warn = list(self._base_checks().values())
+        checks_other_warn[3] = ipc.CheckResult(
+            "Claude Web", "warn", "challenge", penalty=2,
+            id="claude_web", reason_code="WEB_CHALLENGE", latency_ms=500, layer="L2",
+        )
+        verdict_codex, _, _, _ = decide_overall_verdict(
+            100, dims, checks_other_warn, "enriched", "203.0.113.10", "US",
+            target_services=("codex",),
+        )
+        self.assertEqual(verdict_codex, "PASS")
+
+        # 7. Antigravity 卡片即使有延迟也保留“网关可达”文案
+        ag_svcs = {s.id: s for s in assess_services(self._base_checks())}
+        self.assertIn("网关可达", ag_svcs["antigravity"].detail)
+
+        # 8. Web 403 使用 WEB_ACCESS_DENIED
+        r_web_403 = ipc.evaluate_service_probe(web_probe, ipc.HttpResponse(ok=True, status=403, latency_ms=100))
+        self.assertEqual(r_web_403.reason_code, "WEB_ACCESS_DENIED")
+
+        # 9. 统一风险分值校验区分非数字/非整数/越界并支持 "50.0"
+        self.assertEqual(ipc._parse_score_0_100("50.0"), (50, ""))
+        self.assertIn("非数字", ipc._parse_score_0_100("abc")[1])
+        self.assertIn("非整数", ipc._parse_score_0_100("12.9")[1])
+        self.assertIn("超出范围", ipc._parse_score_0_100(150)[1])
 
 
 if __name__ == "__main__":

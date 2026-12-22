@@ -114,6 +114,11 @@ struct L10n {
     var agentSlow: String { en ? "Slow" : "偏慢" }
     var agentUnknown: String { en ? "Unknown" : "未知" }
     var agentOK: String { en ? "OK" : "正常" }
+    var agentSafariBlocked: String { en ? "Safari blocked" : "Safari 受阻" }
+    var dimRep: String { en ? "Rep" : "信誉" }
+    var dimSvc: String { en ? "Svc" : "服务" }
+    var dimNet: String { en ? "Net" : "网络" }
+    var dimCon: String { en ? "Con" : "一致" }
 
     func refreshLabel(_ opt: RefreshInterval) -> String {
         switch opt {

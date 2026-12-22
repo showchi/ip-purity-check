@@ -27,30 +27,36 @@
 - **查什么**：过去 90 天内该出口 IP 被全球管理员/防火墙举报的恶意行为次数与置信分（`abuseConfidenceScore`，0–100）。
 - **申请方式**：在 [AbuseIPDB](https://www.abuseipdb.com/) 注册免费账号，进入 Account → API 创建 Key。
 - **免费额度**：通常支持每日约 1,000 次免费查询（以官网最新策略为准），个人日常体检完全用不完。
-- **评分规则**：
-  - `abuseConfidenceScore >= 50`：`[FAIL]` 高风险（扣 20 分）
-  - `abuseConfidenceScore >= 15` 或 举报次数 `>= 5`：`[WARN]` 轻中度历史举报（扣 8 分）
+- **评分规则（v2.0 信誉维度内）**：
+  - `abuseConfidenceScore >= 50`：`[FAIL]` 高风险（扣 25 分，`REPUTATION_HIGH_RISK`）
+  - `abuseConfidenceScore >= 15` 或 举报次数 `>= 5`：`[WARN]` 轻中度历史举报（扣 10 分）
+  - 缺失/非数字/超出 `0–100` 范围：`[UNKNOWN]`（`DATA_QUALITY`）；网络/429/鉴权/HTTP 异常：`[WARN]`（扣 0 分，`DATA_QUALITY`）
   - 其他：`[PASS]` 干净（不扣分）
 
 ### 2. Scamalytics（`SCAMALYTICS_API_URL` + `SCAMALYTICS_API_KEY`）
 
 - **查什么**：IP 欺诈分（`0–100`）与风险等级（`low` / `medium` / `high` / `very high`），支持 v3 嵌套 JSON 与扁平 JSON 两种返回格式。
 - **申请方式**：在 [Scamalytics](https://scamalytics.com/) 申请免费 API Key（每月约 5,000 次，以官网最新政策为准），批准后从邮件获取专属 API URL（**强制 `https://`**，请勿包含 `?key=...&ip=...`，工具会自动拼接参数）和 API Key。
-- **评分规则**：
-  - `score >= 75` 或 `risk` 为 `"very high"` / `"very_high"`：`[FAIL]` 高风险（扣 20 分）
-  - `score >= 40` 或 `risk == "high"`：`[WARN]` 偏高风险（扣 10 分）
+- **评分规则（v2.0 信誉维度内）**：
+  - `score >= 75` 或 `risk` 为 `"very high"` / `"very_high"`：`[FAIL]` 高风险（扣 25 分，`REPUTATION_HIGH_RISK`）
+  - `score >= 40` 或 `risk == "high"`：`[WARN]` 偏高风险（扣 12 分）
   - `score >= 20` 或 `risk == "medium"`：`[WARN]` 中度风险（扣 5 分）
-  - 其他：`[PASS]` 低风险（不扣分）；网络错误、`429`、`401/403`、非 `200` 或异常/非数字分值均降级为 `[WARN]`（扣 `0` 分）。
+  - 缺失/非数字/超出 `0–100` 范围：`[UNKNOWN]`（`DATA_QUALITY`）；网络/`429`/`401/403`/非 `200`/非 `https://`/含查询参数：`[WARN]`（扣 `0` 分，`DATA_QUALITY`）
+  - 其他：`[PASS]` 低风险（不扣分）。
 
 ### 3. IPQualityScore（`IPQS_API_KEY`）
 
 - **查什么**：对代理/VPN/Tor 识别非常严格的综合欺诈分（`fraud_score`，0–100），以及 `proxy` / `vpn` / `tor` / `recent_abuse` 布尔标记。
 - **申请方式**：在 [IPQualityScore](https://www.ipqualityscore.com/) 注册免费账号，在控制台获取 API Key。
 - **免费额度**：一般按月提供免费额度（以官网最新策略为准）。
-- **评分规则**：
-  - `recent_abuse == true` 或 `fraud_score >= 75`：`[FAIL]` 高风险（扣 20 分）
-  - `fraud_score >= 40` 或命中任一 `proxy/vpn/tor` 标记：`[WARN]` 中度风险（扣 8 分）
+- **评分规则（v2.0 信誉维度内，避免对正常代理过度判定）**：
+  - `recent_abuse == true` 或 `fraud_score >= 90`：`[FAIL]` 高风险（扣 25 分，`REPUTATION_HIGH_RISK`）
+  - `fraud_score >= 85`：`[WARN]` 偏高风险（扣 12 分）
+  - `fraud_score >= 70` 或命中任一 `proxy/vpn/tor` 标记：`[WARN]` 中度风险/代理特征（扣 6 分）
+  - 缺失/非数字/超出 `0–100` 范围：`[UNKNOWN]`（`DATA_QUALITY`）；网络/`429`/非 `200`/API 失败：`[WARN]`（扣 0 分，`DATA_QUALITY`）
   - 其他：`[PASS]` 低风险（不扣分）
+
+> 多风险库组合计分采用去重有限累积策略：`最高单源扣分 + 次高源扣分 × 25%`（封顶 45 分），不无限叠加同一风险。
 
 ---
 
