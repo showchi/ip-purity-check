@@ -26,7 +26,7 @@ chmod +x build_app.sh
 open dist/IPPurityBar.app
 
 # 或打开生成的安装包（内含拖拽到 Applications 的快捷方式）
-open dist/IPPurityBar-0.2.0.dmg
+open dist/IPPurityBar-0.2.1.dmg
 ```
 
 如需开机自启：将 `dist/IPPurityBar.app` 拖入 `/Applications`，再到「系统设置 → 通用 → 登录项」添加即可。

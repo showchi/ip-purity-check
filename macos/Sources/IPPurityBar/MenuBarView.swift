@@ -1,6 +1,38 @@
 import AppKit
 import SwiftUI
 
+private final class AppearanceAnchorView: NSView {
+    var targetAppearance: NSAppearance? {
+        didSet { applyIfNeeded() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyIfNeeded()
+    }
+
+    private func applyIfNeeded() {
+        guard let window else { return }
+        if window.appearance?.name != targetAppearance?.name {
+            window.appearance = targetAppearance
+        }
+    }
+}
+
+private struct WindowAppearanceBridge: NSViewRepresentable {
+    let theme: AppTheme
+
+    func makeNSView(context: Context) -> AppearanceAnchorView {
+        let view = AppearanceAnchorView(frame: .zero)
+        view.targetAppearance = theme.nsAppearance
+        return view
+    }
+
+    func updateNSView(_ nsView: AppearanceAnchorView, context: Context) {
+        nsView.targetAppearance = theme.nsAppearance
+    }
+}
+
 struct MenuBarView: View {
     @ObservedObject var service: CheckerService
     @State private var showDetails = false
@@ -32,6 +64,7 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 370, height: 460, alignment: .top)
+        .background(WindowAppearanceBridge(theme: service.appTheme))
     }
 
     private var mainScrollContent: some View {

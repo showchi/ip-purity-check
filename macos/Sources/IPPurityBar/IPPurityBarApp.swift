@@ -7,7 +7,6 @@ struct IPPurityBarApp: App {
     var body: some Scene {
         MenuBarExtra {
             MenuBarView(service: service)
-                .preferredColorScheme(service.appTheme.colorScheme)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: service.menuBarSymbol)
