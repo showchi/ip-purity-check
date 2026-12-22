@@ -144,7 +144,8 @@ final class CheckerService: ObservableObject {
         switch report.verdict {
         case "PASS": return "checkmark.shield.fill"
         case "WARN": return "exclamationmark.shield.fill"
-        default: return "xmark.shield.fill"
+        case "FAIL": return "xmark.shield.fill"
+        default: return "questionmark.diamond.fill"
         }
     }
 
@@ -153,7 +154,8 @@ final class CheckerService: ObservableObject {
         switch report.verdict {
         case "PASS": return .green
         case "WARN": return .orange
-        default: return .red
+        case "FAIL": return .red
+        default: return .gray
         }
     }
 
@@ -425,8 +427,8 @@ final class CheckerService: ObservableObject {
         group.wait()
         process.waitUntilExit()
 
-        // 退出码 0 (PASS/WARN) 和 2 (FAIL) 都会输出合法 JSON
-        if process.terminationStatus == 0 || process.terminationStatus == 2 {
+        // 退出码 0 (PASS/WARN)、2 (FAIL) 和 3 (UNKNOWN) 都会输出合法 JSON
+        if process.terminationStatus == 0 || process.terminationStatus == 2 || process.terminationStatus == 3 {
             guard !outData.isEmpty else {
                 throw NSError(
                     domain: "IPPurityBar",

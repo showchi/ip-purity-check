@@ -112,6 +112,7 @@ struct L10n {
     var agentOAuthSlow: String { en ? "OAuth slow" : "OAuth 慢" }
     var agentDailySlow: String { en ? "Daily slow" : "Daily 慢" }
     var agentSlow: String { en ? "Slow" : "偏慢" }
+    var agentUnknown: String { en ? "Unknown" : "未知" }
     var agentOK: String { en ? "OK" : "正常" }
 
     func refreshLabel(_ opt: RefreshInterval) -> String {

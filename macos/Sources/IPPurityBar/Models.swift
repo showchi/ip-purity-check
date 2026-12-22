@@ -109,6 +109,9 @@ struct PurityReport: Codable {
         guard let api else {
             return AgentServiceStatus(id: id, title: title, status: "skip", detail: l10n.agentNotChecked)
         }
+        if api.status == "unknown" {
+            return AgentServiceStatus(id: id, title: title, status: "unknown", detail: l10n.agentUnknown)
+        }
         if api.status == "fail" {
             return AgentServiceStatus(id: id, title: title, status: "fail", detail: l10n.agentAPIBlocked)
         }
@@ -123,6 +126,10 @@ struct PurityReport: Codable {
             }
             return AgentServiceStatus(id: id, title: title, status: "fail", detail: failHint)
         }
+        if let web, web.status == "unknown" {
+            let detail = latencyText.map { "\($0) · \(l10n.agentUnknown)" } ?? l10n.agentUnknown
+            return AgentServiceStatus(id: id, title: title, status: "unknown", detail: detail)
+        }
         if let web, web.status == "warn" {
             let hint = web.isChallenge ? l10n.agentWebVerify : webShortHint
             let detail = latencyText.map { "\($0) · \(hint)" } ?? hint
@@ -131,7 +138,13 @@ struct PurityReport: Codable {
         if api.status == "warn" {
             return AgentServiceStatus(id: id, title: title, status: "warn", detail: latencyText ?? l10n.agentSlow)
         }
-        return AgentServiceStatus(id: id, title: title, status: "pass", detail: latencyText ?? l10n.agentOK)
+        if api.status == "pass" {
+            if let web, web.status != "pass" && web.status != "skip" {
+                return AgentServiceStatus(id: id, title: title, status: "unknown", detail: l10n.agentUnknown)
+            }
+            return AgentServiceStatus(id: id, title: title, status: "pass", detail: latencyText ?? l10n.agentOK)
+        }
+        return AgentServiceStatus(id: id, title: title, status: "unknown", detail: l10n.agentUnknown)
     }
 }
 

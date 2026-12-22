@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ipaddress
 import json
 import math
 import os
@@ -554,7 +555,11 @@ def evaluate_service_probe(
             reason_map = {
                 400: "参数缺失属正常",
                 401: "未带 Key 属正常",
-                404: "根路径无内容属正常",
+                404: (
+                    "仅网关可达，未验证地区/账号资格"
+                    if probe_id in ("antigravity_api", "antigravity_daily")
+                    else "根路径无内容属正常"
+                ),
                 405: "GET 探测属正常",
             }
             reason = reason_map.get(resp.status)
@@ -594,7 +599,15 @@ def evaluate_ipv6_leak(ipv4_country: str, ipv6: str, ipv6_country: str) -> Check
             status="pass",
             summary="未检测到 IPv6 出口（无 IPv6 泄漏风险）",
         )
-    if ipv4_country and ipv6_country and ipv4_country.upper() != ipv6_country.upper():
+    if not ipv6_country or not ipv4_country:
+        return CheckResult(
+            name="IPv6 泄漏检测",
+            status="warn",
+            summary="检测到 IPv6 出口，但地区信息缺失，无法确认一致性",
+            details=f"IPv6: {ipv6} (IPv4 国家: {ipv4_country or '未知'}, IPv6 国家: {ipv6_country or '未知'})",
+            penalty=0,
+        )
+    if ipv4_country.upper() != ipv6_country.upper():
         return CheckResult(
             name="IPv6 泄漏检测",
             status="fail",
@@ -606,7 +619,7 @@ def evaluate_ipv6_leak(ipv4_country: str, ipv6: str, ipv6_country: str) -> Check
     return CheckResult(
         name="IPv6 泄漏检测",
         status="pass",
-        summary=f"IPv6 与 IPv4 地区一致 ({ipv6_country or '未知'})",
+        summary=f"IPv6 与 IPv4 地区一致 ({ipv6_country})",
         details=f"IPv6: {ipv6}",
     )
 
@@ -692,6 +705,64 @@ def _format_source_error(source: str, resp: HttpResponse) -> str:
     return f"{source}: HTTP {resp.status}"
 
 
+def _clean_str(value: Any) -> str:
+    """安全提取字符串，避免将 JSON null / 布尔 / 对象转换成 'None' 等脏值。"""
+    if not isinstance(value, str):
+        return ""
+    return value.strip()
+
+
+def _parse_valid_ip(raw: Any, version: Optional[int] = None) -> str:
+    """使用标准库 ipaddress 校验 IP 地址及地址族。"""
+    text = _clean_str(raw)
+    if not text:
+        return ""
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return ""
+    if version is not None and addr.version != version:
+        return ""
+    return str(addr)
+
+
+def _merge_ipv4_observation(
+    info: Dict[str, Any],
+    source: str,
+    obs: Dict[str, Any],
+    errors: List[str],
+) -> None:
+    """仅在同一有效 IP 身份下合并属性，严禁跨 IP 拼接国家/ASN/运营商。"""
+    obs_ip = _parse_valid_ip(obs.get("ip"), version=4)
+    if not obs_ip:
+        errors.append(f"{source}: invalid or empty IPv4")
+        return
+
+    current_ip = info["ip"]
+    if not current_ip:
+        info["ip"] = obs_ip
+    elif obs_ip != current_ip:
+        errors.append(f"{source}: IP 冲突 ({current_ip} vs {obs_ip})，已跳过跨 IP 合并")
+        return
+
+    obs_country = _clean_str(obs.get("country")).upper()
+    if obs_country:
+        if not info["country"]:
+            info["country"] = obs_country
+        elif info["country"] != obs_country:
+            errors.append(f"{source}: 国家冲突 ({info['country']} vs {obs_country})")
+
+    for field_name in ("region", "city", "isp", "org", "asn", "timezone"):
+        val = _clean_str(obs.get(field_name))
+        if val and not info[field_name]:
+            info[field_name] = val
+
+    for bool_field in ("hosting", "proxy", "mobile"):
+        val = obs.get(bool_field)
+        if isinstance(val, bool) and info[bool_field] is None:
+            info[bool_field] = val
+
+
 def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
     info: Dict[str, Any] = {
         "ip": "", "country": "", "region": "", "city": "",
@@ -705,14 +776,17 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
     resp = http_get("https://ipinfo.io/json", proxy, direct, timeout=timeout, ip_version=4)
     if resp.ok and resp.status == 200:
         data = _safe_json(resp.body)
-        info["ip"] = str(data.get("ip", ""))
-        info["country"] = str(data.get("country", "")).upper()
-        info["region"] = str(data.get("region", ""))
-        info["city"] = str(data.get("city", ""))
-        info["org"] = str(data.get("org", ""))
-        info["timezone"] = str(data.get("timezone", ""))
-        if info["org"].startswith("AS"):
-            info["asn"] = info["org"].split(" ", 1)[0]
+        org = _clean_str(data.get("org"))
+        asn = org.split(" ", 1)[0] if org.startswith("AS") else ""
+        _merge_ipv4_observation(info, "ipinfo.io", {
+            "ip": data.get("ip"),
+            "country": data.get("country"),
+            "region": data.get("region"),
+            "city": data.get("city"),
+            "org": org,
+            "asn": asn,
+            "timezone": data.get("timezone"),
+        }, errors)
     else:
         errors.append(_format_source_error("ipinfo.io", resp))
 
@@ -721,25 +795,32 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
         rw = http_get("https://ipwho.is/", proxy, direct, timeout=timeout, ip_version=4)
         if rw.ok and rw.status == 200:
             dw = _safe_json(rw.body)
-            if dw.get("success") is not False and dw.get("ip"):
+            if dw.get("success") is not False and dw.get("ip") is not None:
                 conn = dw.get("connection") if isinstance(dw.get("connection"), dict) else {}
                 tz = dw.get("timezone") if isinstance(dw.get("timezone"), dict) else {}
-                info["ip"] = info["ip"] or str(dw.get("ip", ""))
-                info["country"] = info["country"] or str(dw.get("country_code", "")).upper()
-                info["region"] = info["region"] or str(dw.get("region", ""))
-                info["city"] = info["city"] or str(dw.get("city", ""))
-                info["isp"] = info["isp"] or str(conn.get("isp", ""))
-                info["org"] = info["org"] or str(conn.get("org", ""))
-                asn_val = conn.get("asn")
-                if not info["asn"] and asn_val:
-                    info["asn"] = f"AS{asn_val}" if not str(asn_val).startswith("AS") else str(asn_val)
-                info["timezone"] = info["timezone"] or str(tz.get("id", ""))
+                asn_raw = conn.get("asn")
+                asn_str = ""
+                if isinstance(asn_raw, int) and not isinstance(asn_raw, bool) and asn_raw > 0:
+                    asn_str = f"AS{asn_raw}"
+                elif isinstance(asn_raw, str) and asn_raw.strip():
+                    s = asn_raw.strip()
+                    asn_str = s if s.startswith("AS") else f"AS{s}"
+                _merge_ipv4_observation(info, "ipwho.is", {
+                    "ip": dw.get("ip"),
+                    "country": dw.get("country_code"),
+                    "region": dw.get("region"),
+                    "city": dw.get("city"),
+                    "isp": conn.get("isp"),
+                    "org": conn.get("org"),
+                    "asn": asn_str,
+                    "timezone": tz.get("id"),
+                }, errors)
             else:
-                errors.append(f"ipwho.is: {dw.get('message', 'invalid response')}")
+                errors.append(f"ipwho.is: {_clean_str(dw.get('message')) or 'invalid response'}")
         else:
             errors.append(_format_source_error("ipwho.is", rw))
 
-    # 3. 补充 ip-api.com 的 hosting/proxy/mobile 分类
+    # 3. 补充 ip-api.com 的 hosting/proxy/mobile 分类（仅在同一 IP 下合并）
     ip_api_target = (
         f"http://ip-api.com/json/{urllib.parse.quote(info['ip'])}"
         if info["ip"]
@@ -753,19 +834,23 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
     if r2.ok and r2.status == 200:
         d2 = _safe_json(r2.body)
         if d2.get("status") == "success":
-            info["ip"] = info["ip"] or str(d2.get("query", ""))
-            info["country"] = info["country"] or str(d2.get("countryCode", "")).upper()
-            info["region"] = info["region"] or str(d2.get("regionName", ""))
-            info["city"] = info["city"] or str(d2.get("city", ""))
-            info["isp"] = info["isp"] or str(d2.get("isp", ""))
-            info["org"] = info["org"] or str(d2.get("org", ""))
-            info["asn"] = info["asn"] or (str(d2.get("as", "")).split(" ", 1)[0] if d2.get("as") else "")
-            info["timezone"] = info["timezone"] or str(d2.get("timezone", ""))
-            info["hosting"] = d2.get("hosting") if isinstance(d2.get("hosting"), bool) else None
-            info["proxy"] = d2.get("proxy") if isinstance(d2.get("proxy"), bool) else None
-            info["mobile"] = d2.get("mobile") if isinstance(d2.get("mobile"), bool) else None
+            as_field = _clean_str(d2.get("as"))
+            asn_val = as_field.split(" ", 1)[0] if as_field.startswith("AS") else ""
+            _merge_ipv4_observation(info, "ip-api.com", {
+                "ip": d2.get("query"),
+                "country": d2.get("countryCode"),
+                "region": d2.get("regionName"),
+                "city": d2.get("city"),
+                "isp": d2.get("isp"),
+                "org": d2.get("org"),
+                "asn": asn_val,
+                "timezone": d2.get("timezone"),
+                "hosting": d2.get("hosting"),
+                "proxy": d2.get("proxy"),
+                "mobile": d2.get("mobile"),
+            }, errors)
         else:
-            errors.append(f"ip-api.com: {d2.get('message', 'lookup failed')}")
+            errors.append(f"ip-api.com: {_clean_str(d2.get('message')) or 'lookup failed'}")
     else:
         errors.append(_format_source_error("ip-api.com", r2))
 
@@ -774,7 +859,7 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
         r3 = http_get("https://api.ipify.org?format=json", proxy, direct, timeout=timeout, ip_version=4)
         if r3.ok and r3.status == 200:
             d3 = _safe_json(r3.body)
-            info["ip"] = str(d3.get("ip", ""))
+            _merge_ipv4_observation(info, "api.ipify.org", {"ip": d3.get("ip")}, errors)
         else:
             errors.append(_format_source_error("api.ipify.org", r3))
 
@@ -786,10 +871,10 @@ def fetch_ipv6_info(proxy: str, direct: bool, timeout: float) -> Tuple[str, str]
     if not resp.ok or resp.status != 200:
         return "", ""
     data = _safe_json(resp.body)
-    ip = str(data.get("ip", ""))
-    country = str(data.get("country", "")).upper()
-    if ":" not in ip:
+    ip = _parse_valid_ip(data.get("ip"), version=6)
+    if not ip:
         return "", ""
+    country = _clean_str(data.get("country")).upper()
     return ip, country
 
 

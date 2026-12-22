@@ -77,9 +77,68 @@ class TestClassificationAndScoring(unittest.TestCase):
     def test_evaluate_ipv6_leak(self) -> None:
         self.assertEqual(ipc.evaluate_ipv6_leak("US", "", "").status, "pass")
         self.assertEqual(ipc.evaluate_ipv6_leak("US", "2001:db8::1", "US").status, "pass")
+        missing_country = ipc.evaluate_ipv6_leak("US", "2001:db8::1", "")
+        self.assertEqual(missing_country.status, "warn")
+        self.assertIn("无法确认", missing_country.summary)
         leak = ipc.evaluate_ipv6_leak("US", "240e::1", "CN")
         self.assertEqual(leak.status, "fail")
         self.assertTrue(leak.critical)
+
+    def test_antigravity_404_label_states_gateway_only(self) -> None:
+        probe = {"id": "antigravity_api", "name": "Antigravity API", "url": "https://cloudcode-pa.googleapis.com/", "kind": "api"}
+        res = ipc.evaluate_service_probe(probe, ipc.HttpResponse(ok=True, status=404, latency_ms=500))
+        self.assertEqual(res.status, "pass")
+        self.assertIn("仅网关可达", res.summary)
+
+    @patch("ip_purity_check.cli.http_get")
+    def test_fetch_ipv4_info_blocks_cross_ip_merge_and_null_ip(self, mock_http) -> None:
+        def fake_get(
+            url, proxy, direct, timeout=8.0, ip_version=None,
+            include_headers=False, prefer_browser_tls=False, headers=None,
+        ):
+            if "ipinfo.io" in url:
+                return ipc.HttpResponse(ok=True, status=200, body=json.dumps({"ip": "192.0.2.1"}))
+            if "ipwho.is" in url:
+                return ipc.HttpResponse(
+                    ok=True, status=200,
+                    body=json.dumps({
+                        "success": True,
+                        "ip": "198.51.100.2",
+                        "country_code": "JP",
+                        "connection": {"asn": 123, "isp": "Other ISP"},
+                    }),
+                )
+            if "ip-api.com" in url:
+                return ipc.HttpResponse(
+                    ok=True, status=200,
+                    body=json.dumps({"status": "success", "query": "192.0.2.1", "countryCode": "US"}),
+                )
+            return ipc.HttpResponse(ok=False, error="timeout")
+
+        mock_http.side_effect = fake_get
+        info = ipc.fetch_ipv4_info("", False, 5.0)
+        self.assertEqual(info["ip"], "192.0.2.1")
+        self.assertEqual(info["country"], "US")
+        self.assertEqual(info["asn"], "")
+        self.assertTrue(any("IP 冲突" in e for e in info["errors"]))
+
+    @patch("ip_purity_check.cli.http_get")
+    def test_fetch_ipv4_info_rejects_null_and_invalid_ip(self, mock_http) -> None:
+        def fake_get(
+            url, proxy, direct, timeout=8.0, ip_version=None,
+            include_headers=False, prefer_browser_tls=False, headers=None,
+        ):
+            if "ipinfo.io" in url:
+                return ipc.HttpResponse(ok=True, status=200, body=json.dumps({"ip": None}))
+            if "ipwho.is" in url:
+                return ipc.HttpResponse(ok=True, status=200, body=json.dumps({"success": True, "ip": "not-an-ip"}))
+            if "ip-api.com" in url:
+                return ipc.HttpResponse(ok=True, status=200, body=json.dumps({"status": "success", "query": "2001:db8::1"}))
+            return ipc.HttpResponse(ok=True, status=200, body=json.dumps({"ip": None}))
+
+        mock_http.side_effect = fake_get
+        info = ipc.fetch_ipv4_info("", False, 5.0)
+        self.assertEqual(info["ip"], "")
 
     def test_compute_score_and_verdict(self) -> None:
         score, verdict, _ = ipc.compute_score_and_verdict([ipc.CheckResult("A", "pass", "ok")])
