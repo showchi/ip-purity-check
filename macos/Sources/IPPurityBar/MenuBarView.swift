@@ -115,6 +115,7 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Button {
+                    service.discardSettingsDraft()
                     showSettings = false
                 } label: {
                     HStack(spacing: 3) {
@@ -407,8 +408,13 @@ struct MenuBarView: View {
     }
 
     private func detailsToggleRow(_ report: PurityReport) -> some View {
-        let failCount = report.checks.filter { $0.status == "fail" }.count
-        let warnCount = report.checks.filter { $0.status == "warn" }.count
+        let primary = report.primaryChecks
+        let extraCount = report.checks.count - primary.count
+        let failCount = primary.filter { $0.status == "fail" }.count
+        let warnCount = primary.filter { $0.status == "warn" }.count
+        let unknownCount = primary.filter { $0.status == "unknown" }.count
+        let skipCount = primary.filter { $0.status == "skip" }.count
+        let passCount = primary.filter { $0.status == "pass" }.count
 
         return Button {
             showDetails.toggle()
@@ -420,9 +426,14 @@ struct MenuBarView: View {
                     .frame(width: 10)
                 Text(showDetails ? l.collapseDetails : l.expandDetails)
                     .font(.caption.weight(.medium))
-                Text(l.itemsCount(report.checks.count))
+                Text(l.itemsCount(primary.count))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                if extraCount > 0 {
+                    Text(l.supplementalCount(extraCount))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 if failCount > 0 {
                     badge(l.failBadge(failCount), color: .red)
@@ -430,7 +441,13 @@ struct MenuBarView: View {
                 if warnCount > 0 {
                     badge(l.warnBadge(warnCount), color: .orange)
                 }
-                if failCount == 0 && warnCount == 0 {
+                if unknownCount > 0 {
+                    badge(l.unknownBadge(unknownCount), color: .gray)
+                }
+                if skipCount > 0 {
+                    badge(l.skipBadge(skipCount), color: .secondary)
+                }
+                if extraCount == 0 && !primary.isEmpty && passCount == primary.count {
                     badge(l.allPassBadge, color: .green)
                 }
             }
@@ -455,34 +472,46 @@ struct MenuBarView: View {
 
     private func checksList(_ report: PurityReport) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(report.checks) { item in
-                HStack(alignment: .top, spacing: 8) {
-                    Circle()
-                        .fill(color(for: item.status))
-                        .frame(width: 7, height: 7)
-                        .padding(.top, 4)
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 4) {
-                            Text(item.name)
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            if let pen = item.penalty, pen > 0 {
-                                Text("-\(pen)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Text(item.summary)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+            checkRows(report.primaryChecks)
+            let extra = report.supplementalChecks
+            if !extra.isEmpty {
+                Divider()
+                Text(l.supplementalTitle)
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                checkRows(extra)
             }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
+    }
+
+    private func checkRows(_ checks: [CheckItem]) -> some View {
+        ForEach(checks) { item in
+            HStack(alignment: .top, spacing: 8) {
+                Circle()
+                    .fill(color(for: item.status))
+                    .frame(width: 7, height: 7)
+                    .padding(.top, 4)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(item.name)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if item.layer != "supplemental", let pen = item.penalty, pen > 0 {
+                            Text("-\(pen)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(item.summary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 
     private func manualLinksRow(_ report: PurityReport) -> some View {
@@ -541,7 +570,7 @@ struct MenuBarView: View {
                 Button(l.saveAndCheck) {
                     if service.saveCredentials() {
                         showSettings = false
-                        Task { await service.runCheck() }
+                        service.requestCheckAfterSave()
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -555,6 +584,7 @@ struct MenuBarView: View {
                 .foregroundStyle(.secondary)
 
                 Button(l.settings) {
+                    service.discardSettingsDraft()
                     showSettings = true
                 }
                 .buttonStyle(.plain)

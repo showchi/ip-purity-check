@@ -37,6 +37,73 @@ SERVICE_ENDPOINTS_MAP: Dict[str, Dict[str, Any]] = {
     },
 }
 
+TARGET_PRIMARY_API_IDS = frozenset(
+    cfg["primary_api"] for cfg in SERVICE_ENDPOINTS_MAP.values()
+)
+
+# 统一端点归属映射（含 macOS Safari 补充证据）
+ENDPOINT_TO_SERVICE: Dict[str, str] = {
+    eid: svc_id
+    for svc_id, cfg in SERVICE_ENDPOINTS_MAP.items()
+    for eid in (cfg["primary_api"], cfg["auxiliary"])
+}
+ENDPOINT_TO_SERVICE["claude_web_safari"] = "claude"
+
+ALL_SERVICE_ENDPOINT_IDS = frozenset(ENDPOINT_TO_SERVICE.keys())
+_IPV4_REASONS = frozenset((
+    "IP_SOURCE_MISMATCH", "IPV4_UNAVAILABLE", "COUNTRY_RESTRICTED",
+    "COUNTRY_UNKNOWN", "COUNTRY_UNVERIFIED_HTTP", "COUNTRY_UNLISTED",
+))
+_IPV6_REASONS = frozenset(("IPV6_UNVERIFIED", "IPV6_COUNTRY_MISMATCH"))
+REPUTATION_CHECK_IDS = ("abuseipdb", "scamalytics", "ipqs")
+_IP_TYPE_REASONS = frozenset(("HOSTING_NETWORK", "PROXY_TAGGED", "ASN_UNKNOWN"))
+_RISK_REASONS = frozenset(("REPUTATION_HIGH_RISK", "DATA_QUALITY"))
+# 配置和查询覆盖仅由信誉维度汇总产生，不能从单项检查继承。
+_DERIVED_REPUTATION_REASONS = frozenset((
+    "REPUTATION_UNCONFIGURED", "REPUTATION_UNAVAILABLE", "REPUTATION_PARTIAL",
+))
+REPUTATION_REASONS = _IP_TYPE_REASONS | _RISK_REASONS | _DERIVED_REPUTATION_REASONS
+CAPABILITY_ERROR_CODES = frozenset(("PROXY_UNSUPPORTED", "CLIENT_UNAVAILABLE"))
+TRANSPORT_FAIL_CODES = frozenset((
+    "API_TIMEOUT",
+    "WEB_TIMEOUT",
+    "CONNECT_TIMEOUT",
+    "DNS_FAILURE",
+    "TLS_FAILURE",
+    "CONNECT_REFUSED",
+    "CONNECTION_RESET",
+))
+_API_ENDPOINT_IDS = TARGET_PRIMARY_API_IDS | {"antigravity_daily"}
+_WEB_ENDPOINT_IDS = ALL_SERVICE_ENDPOINT_IDS - _API_ENDPOINT_IDS
+_API_REASONS = frozenset(("API_TIMEOUT", "API_ACCESS_DENIED", "API_CHALLENGE"))
+_WEB_REASONS = frozenset(("WEB_TIMEOUT", "WEB_ACCESS_DENIED", "WEB_CHALLENGE", "WEB_OK"))
+_SERVICE_REASONS = TRANSPORT_FAIL_CODES | CAPABILITY_ERROR_CODES | frozenset((
+    "SERVICE_RATE_LIMITED", "SERVICE_UNAVAILABLE", "SLOW_RESPONSE", "PROBE_ERROR",
+    "PROXY_AUTH_REQUIRED", "NETWORK_OFFLINE",
+))
+_LOCAL_OR_PROXY_REASONS = CAPABILITY_ERROR_CODES | {"PROXY_AUTH_REQUIRED", "NETWORK_OFFLINE"}
+SUPPORTED_RECOMPUTE_SCHEMA_VERSIONS = frozenset((1, 2))
+VALID_CHECK_STATUSES = frozenset(("pass", "warn", "fail", "unknown", "skip"))
+
+
+def is_scorable_check(chk: Optional["CheckResult"]) -> bool:
+    """E02: 统一有效评分证据过滤（排除已取消探测与不可比独立路径 supplemental）。"""
+    if chk is None:
+        return False
+    return chk.reason_code != "PROBE_CANCELLED" and chk.layer != "supplemental"
+
+
+def has_usable_result(chk: Optional["CheckResult"]) -> bool:
+    """保留可比较的确定结果，包括本地和代理告警。"""
+    return chk is not None and is_scorable_check(chk) and chk.status in ("pass", "warn", "fail")
+
+
+def has_endpoint_evidence(chk: Optional["CheckResult"]) -> bool:
+    """本地探测器和代理认证告警不能补足目标端点覆盖。"""
+    return (has_usable_result(chk) and chk.layer != "detector"
+            and chk.effective_reason_code not in _LOCAL_OR_PROXY_REASONS)
+
+
 # 初始维度权重（按二次复核建议保留 35/35/15/15 作为初始参数）
 DIMENSION_WEIGHTS: Dict[str, float] = {
     "reputation": 0.35,
@@ -62,6 +129,8 @@ class HttpResponse:
     body: str = ""
     latency_ms: int = 0
     error: str = ""
+    error_type: str = ""
+    client_mode: str = ""
 
 
 @dataclass
@@ -76,6 +145,30 @@ class CheckResult:
     reason_code: str = ""
     latency_ms: Optional[int] = None
     layer: str = ""  # "L1" | "L2" | "reputation" | "egress"
+    client_mode: str = ""  # "curl" | "urllib" | "browser-tls" | "webkit"
+
+    @property
+    def effective_reason_code(self) -> str:
+        """原始原因保留在 checks，仅汇总可比较且归属正确的证据。"""
+        if not is_scorable_check(self):
+            return ""
+        if self.reason_code in _IPV4_REASONS and self.id != "egress_ip":
+            return ""
+        if self.reason_code in _IPV6_REASONS and self.id != "ipv6_leak":
+            return ""
+        if self.reason_code in _IP_TYPE_REASONS and self.id != "ip_type":
+            return ""
+        if self.reason_code in _RISK_REASONS and self.id not in REPUTATION_CHECK_IDS:
+            return ""
+        if self.reason_code in _DERIVED_REPUTATION_REASONS:
+            return ""
+        if self.reason_code in _API_REASONS and self.id not in _API_ENDPOINT_IDS:
+            return ""
+        if self.reason_code in _WEB_REASONS and self.id not in _WEB_ENDPOINT_IDS:
+            return ""
+        if self.reason_code in _SERVICE_REASONS and self.id not in ALL_SERVICE_ENDPOINT_IDS:
+            return ""
+        return self.reason_code
 
 
 @dataclass

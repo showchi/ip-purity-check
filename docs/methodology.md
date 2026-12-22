@@ -24,9 +24,10 @@
 - **判断依据**：
   - 主流支持地区（`US`、`JP`、`SG`、`GB`、`DE`、`NL`、`CA`、`AU`、`KR`、`TW`、`FR`）判 `[PASS]`；
   - 常见受限地区（`CN`、`HK`、`MO`、`RU`、`BY`、`IR`、`KP`、`SY`、`CU`、`VE`）：若由 **HTTPS 源** 确认则判 `[FAIL]`（关键项，扣 40 分，`COUNTRY_RESTRICTED`）；若仅由 **明文 HTTP 源**（如 `ip-api.com`）报告则降权为 `[WARN]`（扣 15 分，非关键项，`COUNTRY_UNVERIFIED_HTTP`），不单独判 `FAIL`；
+  - HTTPS 出口查询源不允许重定向到 HTTP。ipwho.is 返回 `success` 字段时仅接受布尔值 `true`，缺少该字段时仍校验 IP 和国家码。
   - 多源返回不同 IP 或不同国家时，禁止跨 IP 合并属性并标记冲突（`IP_SOURCE_MISMATCH`）；
   - 其余非主流地区判 `[WARN]`（扣 6 分，提醒人工确认目标平台支持列表）；
-  - 若所有 IP 查询源均失败：若**至少 1 个 AI 服务可达**（多为共享 IP 触发查询接口 `429` 限流），判 `[WARN]`（非关键项，`IPV4_UNAVAILABLE`，总评 `UNKNOWN`）并附各源报错详情；若**全部 AI 服务也不可达**，判 `[FAIL]`（关键项，扣 40 分）。
+  - 所有 IP 查询源均失败时，若至少一个目标服务可达，出口项为 `WARN`，并附各源报错详情。只有所选服务的核心 API 全部明确发生传输故障，且没有目标 HTTP 响应证据时，才将出口项判为关键 `FAIL`（扣 40 分）。仅有辅助端点超时、代理认证或探测能力不足时，出口项为 `UNKNOWN`。已确认的核心 API 失败仍独立决定总评。
 - **为什么有效**：即使你的 IP 干净、延迟极低，只要出口落在 `HK` 等受限地区，OpenAI / Claude 等服务仍会直接拦截或超时（实测中 HK 节点即为 `10/100 FAIL`）。
 
 ### 2. IP 类型判定（住宅/ISP vs 机房 IDC vs Proxy/VPN）
@@ -65,15 +66,23 @@
 - **为什么不带 Key 返回 `401/404/405` 也算 PASS？**  
   因为这些状态码证明你的 TCP/TLS/代理/地区**已经成功穿过平台边缘防火墙到达业务鉴权层**；如果被地区限制、代理丢包、TLS 重置或 Cloudflare 拦截，你根本拿不到业务层的 `401/405`，而是会收到超时、`TLS connect error`、`403` 或 `cf-mitigated: challenge`。
 - **延迟、限流与异常状态码**：API 探测 `>= 2.5s` 或 Web 探测 `>= 3s` 判 `[WARN]`（扣 3 分，`SLOW_RESPONSE`）；`HTTP 429` 判 `[WARN]`（扣 4 分，`SERVICE_RATE_LIMITED`，不降低 IP 信誉）；`HTTP 5xx` 判 `[WARN]`（扣 4 分，`SERVICE_UNAVAILABLE`，不降低 IP 信誉）；其余非预期状态码判 `[WARN]`（扣 4 分，`PROBE_ERROR`）。
+- **代理认证**：HTTP 407 或 CONNECT 认证失败时，单项提示 `PROXY_AUTH_REQUIRED`（L1，WARN）。代理响应时间不计入目标 API 延迟或超时，也不补足目标覆盖。缺少核心 API 证据且无已确认关键失败时，总评为 `UNKNOWN`。
+- urllib 按 CONNECT 返回的 407 状态码识别代理认证，兼容空白和自定义原因短语。
+- **冲突证据**：未命中代理认证或明确挑战时，若 HTTP 429 或 5xx 的完整 JSON 在有效错误字段中包含明确的地区拒绝码（如 `error.code = unsupported_country`），按地区拒绝判定。普通文字、示例数据或截断 JSON 保留限流或服务异常结论。
+- curl 与可比的 Safari 探测合计最多覆盖一个 Claude Web 端点。设备离线、探测器异常等本地告警保留在报告中，不能补足 Web 覆盖。
+- 重算保留原始检查记录，汇总与建议按原因码归属处理。Antigravity Daily 使用 API 类原因码，Google OAuth 和 Claude Safari 使用 Web 类原因码。
+- **地区错误解析**：JSON 超过解析预算且未能确认地区拒绝时，核心 API 标为 `UNKNOWN`，辅助端点（包括 Antigravity Daily）标为 `WARN`。两者均记录 `PROBE_ERROR`，不补足端点覆盖。urllib 读取中断时保留已收到的 HTTP 状态、响应头和可恢复的正文，已确认的地区拒绝、限流和服务异常仍按对应规则判断。
+- 重算会根据 IPv6 地址与国家重新判断可比观测。已取消或标记为 `supplemental` 的 IPv6 检查保持原标记，不计入一致性评分。
 - **服务分层（L1 / L2 / L3）**：当前工具仅验证 **L1 网络可达性** 与已取得证据的 **L2 访问限制/质询**，不验证 L3 账号登录权限与实际模型推理调用（如 Antigravity `404` 明确标注“仅网关可达，未验证地区/账号资格”）。
 - **Cloudflare 质询识别（已针对 `curl` 指纹做降权优化）**：检测响应头 `cf-mitigated: challenge` 及页面特征（如 `Just a moment...`、`challenge-platform`）。
   - **默认 `curl` 模式下**：由于 `claude.ai` 等站点对非浏览器 TLS/HTTP2 指纹（JA3/JA4）极其敏感，连干净出口也经常触发质询。因此工具将其判定为 **`[WARN]`（仅扣 2 分）**，明确标注 `[curl 指纹]`，避免“假阳性固定扣分”掩盖节点本身 API 表现优异的事实。
   - **可选 `curl_cffi` 浏览器 TLS 指纹模式下**（用户按需 `pip install curl_cffi`，非强制依赖）：若模拟浏览器 TLS 指纹后仍触发 Cloudflare 质询，则判定为 **`[FAIL]`（扣 10 分）**。
   - **真实拦截不受影响**：超时、`TLS connect error`、非 Cloudflare 质询的 `403` / `451` / `unsupported_country` 在任何模式下都保持 **`[FAIL]`**。
-  - **macOS 菜单栏 App 增强**：`IPPurityBar` 会额外使用临时 `WKWebView`（Safari 内核，`.nonPersistent()`）对 `claude.ai` 做只读探测，并**同时保留 `curl` 与 `WKWebView` 双证据**（不删除原有 `claude_web` 检测项，也不粗暴覆盖 `claude_api` 自身的 `warn`/`fail`）；在 macOS 13 或自定义代理协议/格式无法解析（如缺端口、非 `http/https/socks5`）时自动跳过 `WKWebView` 探测，避免直连结果误判。
+  - **macOS 菜单栏 App 增强**：`IPPurityBar` 会额外使用临时 `WKWebView`（Safari 内核，`.nonPersistent()`）对 `claude.ai` 做只读探测，并**同时保留 `curl` 与 `WKWebView` 双证据**（不删除原有 `claude_web` 检测项，也不粗暴覆盖 `claude_api` 自身的 `warn`/`fail`）；未设置自定义代理时，macOS 13 及以上均执行探测。设置自定义代理时，macOS 13 跳过探测，macOS 14 及以上仅支持带端口的 `http` 和 `socks5` 代理。Safari 探测也接受 `socks5h`，按 `socks5` 配置处理，不保证与 curl 的 DNS 解析行为一致。自定义 `https` 代理会显式记录为 `skip`，其他不支持的协议或无效配置也跳过探测，避免直连结果误判。详见 [macOS 客户端说明](../macos/README.md)。
 
 ### 5. 可选第三方风险库（AbuseIPDB / Scamalytics / IPQS）
-- 详见 [api-keys.md](api-keys.md)。配置后自动扣分，未配置则 `[SKIP]` 并生成含当前 IP 的直达网页链接。
+- 详见 [api-keys.md](api-keys.md)。有 IPv4 时按有效查询结果计分，未配置的库标为 `[SKIP]`。缺少 IPv4 时不发送风险库请求，仍记录已配置的库和未查询原因。
+- AbuseIPDB 的举报次数必须为非负整数。IPQS 的成功标志及返回的风险标志必须为布尔值。格式错误或单库异常记为 `DATA_QUALITY`，不计入成功查询数。
 
 ---
 
@@ -87,6 +96,8 @@
 | `services`（服务可达） | 35% | 80 | 仅统计 `--services` 目标服务，共享端点（如 `google_oauth`）不重复计分 |
 | `network`（网络质量） | 15% | 60 | 仅基于有效 API 延迟与超时，不虚构丢包率/稳定性 |
 | `consistency`（出口一致） | 15% | 80 | 多源 IP/国家冲突与 IPv4/IPv6 一致性 |
+
+四维分数按整数百分比加权后统一除以 100，按最接近的整数取整，恰好半分时取偶数。
 
 评估模式（`assessment_mode`）：`basic`（未配置可选风险库，本身不触发 `WARN`）、`enriched`（已配置且全部成功）、`partial`（已配置但部分查询失败/数据异常，限制推荐结论为 `WARN`）。
 

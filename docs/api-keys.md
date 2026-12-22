@@ -35,6 +35,7 @@
 
 ### 2. Scamalytics（`SCAMALYTICS_API_URL` + `SCAMALYTICS_API_KEY`）
 
+- 地址和密钥需在同一处成对配置。进程环境已提供任一字段时，不从 `.env` 补齐另一项。外层或内层返回错误、状态或风险等级类型异常时，记录 `DATA_QUALITY`，不计入查询成功数。
 - **查什么**：IP 欺诈分（`0–100`）与风险等级（`low` / `medium` / `high` / `very high`），支持 v3 嵌套 JSON 与扁平 JSON 两种返回格式。
 - **申请方式**：在 [Scamalytics](https://scamalytics.com/) 申请免费 API Key（每月约 5,000 次，以官网最新政策为准），批准后从邮件获取专属 API URL（**强制 `https://`**，请勿包含 `?key=...&ip=...`，工具会自动拼接参数）和 API Key。
 - **评分规则（v2.0 信誉维度内）**：

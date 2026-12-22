@@ -11,5 +11,6 @@ let package = Package(
             name: "IPPurityBar",
             path: "Sources/IPPurityBar"
         ),
+        .testTarget(name: "IPPurityBarTests", dependencies: ["IPPurityBar"]),
     ]
 )

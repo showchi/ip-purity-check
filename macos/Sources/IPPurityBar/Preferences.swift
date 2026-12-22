@@ -78,6 +78,14 @@ struct L10n {
     var warnBadge: (Int) -> String {
         { n in self.en ? "\(n) warn" : "\(n) 警告" }
     }
+    var unknownBadge: (Int) -> String {
+        { n in self.en ? "\(n) unkn" : "\(n) 未知" }
+    }
+    var skipBadge: (Int) -> String {
+        { n in self.en ? "\(n) skip" : "\(n) 跳过" }
+    }
+    var supplementalTitle: String { en ? "Additional checks · Not scored" : "补充检测 · 不参与评分" }
+    func supplementalCount(_ count: Int) -> String { en ? "+\(count) extra" : "+\(count) 补充" }
     var allPassBadge: String { en ? "All pass" : "全通过" }
 
     var recentHistoryTitle: String { en ? "Recent History (30 days)" : "最近记录（保留 30 天）" }
@@ -115,6 +123,8 @@ struct L10n {
     var agentSlow: String { en ? "Slow" : "偏慢" }
     var agentUnknown: String { en ? "Unknown" : "未知" }
     var agentOK: String { en ? "OK" : "正常" }
+    var agentSafariNetworkError: String { en ? "Safari network error" : "Safari 网络异常" }
+    var agentSafariWarning: String { en ? "Safari warning" : "Safari 异常" }
     var agentSafariBlocked: String { en ? "Safari blocked" : "Safari 受阻" }
     var dimRep: String { en ? "Rep" : "信誉" }
     var dimSvc: String { en ? "Svc" : "服务" }

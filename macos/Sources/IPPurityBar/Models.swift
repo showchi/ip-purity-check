@@ -95,6 +95,9 @@ struct PurityReport: Codable {
         case elapsedMs = "elapsed_ms"
     }
 
+    var primaryChecks: [CheckItem] { checks.filter { $0.layer != "supplemental" } }
+    var supplementalChecks: [CheckItem] { checks.filter { $0.layer == "supplemental" } }
+
     var locationSummary: String {
         [country, city].filter { !$0.isEmpty }.joined(separator: " ")
     }
@@ -152,12 +155,12 @@ struct PurityReport: Codable {
         webShortHint: String,
         l10n: L10n
     ) -> AgentServiceStatus {
-        let api = checks.first { $0.checkId == apiId || $0.name == apiName }
-        let web = checks.first { $0.checkId == webId || $0.name == webName }
+        let api = checks.first { $0.isComparable && ($0.checkId == apiId || $0.name == apiName) }
+        let web = checks.first { $0.isComparable && ($0.checkId == webId || $0.name == webName) }
         let apiLatency = api?.latencyMs ?? api?.extractedLatencyMs
         let latencyText = apiLatency.map { "\($0)ms" }
 
-        guard let api else {
+        guard let api, api.status != "skip" else {
             return AgentServiceStatus(id: id, title: title, status: "skip", detail: l10n.agentNotChecked)
         }
         if api.status == "unknown" {
@@ -177,9 +180,18 @@ struct PurityReport: Codable {
             }
             return AgentServiceStatus(id: id, title: title, status: "fail", detail: failHint)
         }
-        if let web, web.status == "unknown" {
+        // 与 Python 聚合一致，Safari 可补足缺失的 Web 结果，明确失败优先于普通告警。
+        let safari = id == "claude" ? checks.first { $0.checkId == "claude_web_safari" && $0.isComparable } : nil
+        if let web, !["pass", "warn", "skip"].contains(web.status),
+           safari?.hasEndpointEvidence != true, api.reasonCode != "PROXY_AUTH_REQUIRED" {
             let detail = latencyText.map { "\($0) · \(l10n.agentUnknown)" } ?? l10n.agentUnknown
             return AgentServiceStatus(id: id, title: title, status: "unknown", detail: detail)
+        }
+        if let safari, safari.status == "fail" {
+            let netCodes = ["WEB_TIMEOUT", "CONNECT_TIMEOUT", "DNS_FAILURE", "TLS_FAILURE", "CONNECT_REFUSED", "CONNECTION_RESET"]
+            let isNetErr = safari.reasonCode.map { netCodes.contains($0) } ?? false
+            return AgentServiceStatus(id: id, title: title, status: "fail",
+                                      detail: isNetErr ? l10n.agentSafariNetworkError : l10n.agentSafariBlocked)
         }
         if let web, web.status == "warn" {
             let hint = web.isChallenge ? l10n.agentWebVerify : webShortHint
@@ -190,8 +202,10 @@ struct PurityReport: Codable {
             return AgentServiceStatus(id: id, title: title, status: "warn", detail: latencyText ?? l10n.agentSlow)
         }
         if api.status == "pass" {
-            if let web, web.status != "pass" && web.status != "skip" {
-                return AgentServiceStatus(id: id, title: title, status: "unknown", detail: l10n.agentUnknown)
+            if let safari, safari.status == "warn" {
+                let hint = safari.isChallenge ? l10n.agentWebVerify : l10n.agentSafariWarning
+                let detail = latencyText.map { "\($0) · \(hint)" } ?? hint
+                return AgentServiceStatus(id: id, title: title, status: "warn", detail: detail)
             }
             return AgentServiceStatus(id: id, title: title, status: "pass", detail: latencyText ?? l10n.agentOK)
         }
@@ -217,6 +231,7 @@ struct CheckItem: Codable, Identifiable {
     let reasonCode: String?
     let latencyMs: Int?
     let layer: String?
+    let clientMode: String?
 
     enum CodingKeys: String, CodingKey {
         case checkId = "id"
@@ -224,6 +239,7 @@ struct CheckItem: Codable, Identifiable {
         case reasonCode = "reason_code"
         case latencyMs = "latency_ms"
         case layer
+        case clientMode = "client_mode"
     }
 
     init(
@@ -236,7 +252,8 @@ struct CheckItem: Codable, Identifiable {
         critical: Bool? = false,
         reasonCode: String? = nil,
         latencyMs: Int? = nil,
-        layer: String? = nil
+        layer: String? = nil,
+        clientMode: String? = nil
     ) {
         self.checkId = checkId
         self.name = name
@@ -248,6 +265,7 @@ struct CheckItem: Codable, Identifiable {
         self.reasonCode = reasonCode
         self.latencyMs = latencyMs
         self.layer = layer
+        self.clientMode = clientMode
     }
 
     var id: String {
@@ -255,6 +273,15 @@ struct CheckItem: Codable, Identifiable {
             return checkId
         }
         return "\(name)-\(summary)"
+    }
+
+    fileprivate var isComparable: Bool {
+        layer != "supplemental" && reasonCode != "PROBE_CANCELLED"
+    }
+
+    fileprivate var hasEndpointEvidence: Bool {
+        isComparable && ["pass", "warn", "fail"].contains(status) && layer != "detector"
+            && !["NETWORK_OFFLINE", "PROXY_AUTH_REQUIRED", "CLIENT_UNAVAILABLE", "PROXY_UNSUPPORTED"].contains(reasonCode ?? "")
     }
 
     var isChallenge: Bool {
@@ -295,6 +322,7 @@ struct HistorySnapshot: Codable, Identifiable {
     let verdict: String
     let scoringVersion: String?
     let proxyMode: String?
+    let proxyIdentity: String?
 
     init(
         id: UUID = UUID(),
@@ -305,7 +333,8 @@ struct HistorySnapshot: Codable, Identifiable {
         score: Int?,
         verdict: String,
         scoringVersion: String? = nil,
-        proxyMode: String? = nil
+        proxyMode: String? = nil,
+        proxyIdentity: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -316,6 +345,7 @@ struct HistorySnapshot: Codable, Identifiable {
         self.verdict = verdict
         self.scoringVersion = scoringVersion
         self.proxyMode = proxyMode
+        self.proxyIdentity = proxyIdentity
     }
 }
 

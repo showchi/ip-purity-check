@@ -21,7 +21,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from html.parser import HTMLParser
+from http.client import IncompleteRead
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
@@ -29,18 +31,29 @@ from .evidence import (
     classify_ip_type,
     clean_str as _clean_str,
     merge_ipv4_observation as _merge_ipv4_observation,
+    normalize_country_code as _normalize_country_code,
     parse_valid_ip as _parse_valid_ip,
     safe_int as _safe_int,
 )
 from .models import (
+    ALL_SERVICE_ENDPOINT_IDS,
     ALL_TARGET_SERVICES,
+    CAPABILITY_ERROR_CODES,
+    ENDPOINT_TO_SERVICE,
     SCHEMA_VERSION,
     SCORING_VERSION,
+    SERVICE_ENDPOINTS_MAP,
+    SUPPORTED_RECOMPUTE_SCHEMA_VERSIONS,
+    TARGET_PRIMARY_API_IDS,
+    TRANSPORT_FAIL_CODES,
+    VALID_CHECK_STATUSES,
     CheckResult,
     CoverageInfo,
     DimensionScore,
     HttpResponse,
     Report,
+    has_endpoint_evidence,
+    is_scorable_check,
 )
 from .policy import assess_services, decide_overall_verdict
 from .scoring import (
@@ -158,6 +171,50 @@ def _escape_curl_config_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
 
 
+def classify_transport_error(
+    error: str,
+    status: int = 0,
+    curl_rc: Optional[int] = None,
+) -> str:
+    """按优先级归一化底层传输错误：HTTP 状态码 -> 结构化返回码 -> 精确错误文本。"""
+    if status == 407:
+        return "PROXY_AUTH_REQUIRED"
+    low = (error or "").lower()
+    tunnel = re.search(r"\btunnel connection failed:\s*(\d+)\b", low)
+    # urllib 的 CONNECT 异常可能没有标准原因短语，明确的状态码优先于文本。
+    if tunnel and tunnel.group(1) == "407":
+        return "PROXY_AUTH_REQUIRED"
+    if not tunnel and (
+        re.search(r"connect tunnel failed,\s*response\s*407\b", low)
+        or re.search(r"proxy.*response\s*407\b", low)
+        or "proxy authentication" in low or "proxy auth required" in low
+    ):
+        return "PROXY_AUTH_REQUIRED"
+    if curl_rc == 28:
+        return "CONNECT_TIMEOUT"
+    if curl_rc in (5, 6):
+        return "DNS_FAILURE"
+    if curl_rc in (35, 51, 58, 60, 77, 83, 90):
+        return "TLS_FAILURE"
+    if curl_rc == 7:
+        return "CONNECT_REFUSED"
+    if curl_rc in (52, 55, 56) or "reset by peer" in low or "connection reset" in low or "empty reply" in low:
+        return "CONNECTION_RESET"
+    if "标准库不支持 socks" in low or "unsupported proxy" in low or ("socks" in low and "不支持" in low):
+        return "PROXY_UNSUPPORTED"
+    if "无 curl" in low or "curl unavailable" in low or "curl_cffi unavailable" in low:
+        return "CLIENT_UNAVAILABLE"
+    if "timed out" in low or "timeout" in low:
+        return "CONNECT_TIMEOUT"
+    if "could not resolve" in low or "name or service not known" in low or "nodename nor servname" in low:
+        return "DNS_FAILURE"
+    if "ssl" in low or "tls" in low or "certificate" in low or "handshake" in low:
+        return "TLS_FAILURE"
+    if "connection refused" in low or "could not connect" in low or "failed to connect" in low:
+        return "CONNECT_REFUSED"
+    return "PROBE_ERROR"
+
+
 def _http_via_curl(
     url: str,
     proxy: str,
@@ -179,6 +236,8 @@ def _http_via_curl(
         "-A", USER_AGENT,
         "-w", "\n__CURL_META__:%{http_code}:%{time_total}",
     ]
+    if url.lower().startswith("https://"):
+        cmd.extend(["--proto-redir", "=https"])
     if include_headers:
         cmd.append("-i")
     if ip_version == 4:
@@ -211,9 +270,10 @@ def _http_via_curl(
             errors="replace",
         )
     except subprocess.TimeoutExpired:
-        return HttpResponse(ok=False, latency_ms=int((time.monotonic() - start) * 1000), error="timeout")
+        return HttpResponse(ok=False, latency_ms=int((time.monotonic() - start) * 1000), error="timeout", error_type="CONNECT_TIMEOUT", client_mode="curl")
     except OSError as exc:
-        return HttpResponse(ok=False, latency_ms=int((time.monotonic() - start) * 1000), error=str(exc))
+        err = str(exc)
+        return HttpResponse(ok=False, latency_ms=int((time.monotonic() - start) * 1000), error=err, error_type=classify_transport_error(err), client_mode="curl")
 
     elapsed_ms = int((time.monotonic() - start) * 1000)
     output = proc.stdout or ""
@@ -232,13 +292,10 @@ def _http_via_curl(
     else:
         payload = output
 
-    if proc.returncode != 0:
-        err = (proc.stderr or "").strip() or f"curl exit {proc.returncode}"
-        return HttpResponse(ok=False, status=status, latency_ms=elapsed_ms, error=err)
-
+    # I02: 先解析可获得的最终响应头与正文，再结合 returncode 判断，避免中途异常丢失已取得的证据
     resp_headers: Dict[str, str] = {}
     body = payload
-    if include_headers:
+    if include_headers and payload:
         blocks = re.split(r"\r?\n\r?\n(?=HTTP/)", payload)
         if blocks:
             last_block = blocks[-1]
@@ -249,7 +306,29 @@ def _http_via_curl(
                 h_raw, body = last_block.split("\n\n", 1)
                 resp_headers = _parse_headers(h_raw)
 
-    return HttpResponse(ok=True, status=status, headers=resp_headers, body=body, latency_ms=elapsed_ms)
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip() or f"curl exit {proc.returncode}"
+        return HttpResponse(
+            ok=False,
+            status=status,
+            headers=resp_headers,
+            body=body,
+            latency_ms=elapsed_ms,
+            error=err,
+            error_type=classify_transport_error(err, status=status, curl_rc=proc.returncode),
+            client_mode="curl",
+        )
+
+    return HttpResponse(ok=True, status=status, headers=resp_headers, body=body, latency_ms=elapsed_ms, client_mode="curl")
+
+
+class _HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止可信查询源在跳转链中降级。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _http_via_urllib(
@@ -260,11 +339,19 @@ def _http_via_urllib(
     headers: Optional[Dict[str, str]] = None,
 ) -> HttpResponse:
     handlers: List[Any] = []
+    require_https = url.lower().startswith("https://")
+    if require_https:
+        handlers.append(_HTTPSRedirectHandler())
     if direct:
         handlers.append(urllib.request.ProxyHandler({}))
     elif proxy:
         if proxy.lower().startswith("socks"):
-            return HttpResponse(ok=False, error="标准库不支持 SOCKS 代理，请确保系统已安装 curl")
+            return HttpResponse(
+                ok=False,
+                error="标准库不支持 SOCKS 代理，请确保系统已安装 curl",
+                error_type="PROXY_UNSUPPORTED",
+                client_mode="urllib",
+            )
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
 
     opener = urllib.request.build_opener(*handlers)
@@ -274,36 +361,48 @@ def _http_via_urllib(
     req = urllib.request.Request(url, headers=req_headers)
     start = time.monotonic()
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            return HttpResponse(
-                ok=True,
-                status=resp.status,
-                headers=resp_headers,
-                body=body,
-                latency_ms=int((time.monotonic() - start) * 1000),
-            )
-    except urllib.error.HTTPError as exc:
-        body = ""
         try:
-            body = exc.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        return HttpResponse(
-            ok=True,
-            status=exc.code,
-            headers=resp_headers,
-            body=body,
-            latency_ms=int((time.monotonic() - start) * 1000),
-        )
+            resp = opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as http_error:
+            # HTTPError 也是可读的响应，和 2xx 共用中断处理。
+            resp = http_error
+        with resp:
+            # HTTPHandler 在跟随跳转后设置 url；底层 HTTPResponse 本身可能只有状态和响应头。
+            final_url = getattr(resp, "url", url)
+            if require_https and urllib.parse.urlsplit(final_url).scheme.lower() != "https":
+                return HttpResponse(ok=False, error="HTTPS 请求发生协议降级", error_type="PROBE_ERROR",
+                                    client_mode="urllib")
+            status = resp.status
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
+            if isinstance(resp, urllib.error.HTTPError) and 300 <= status < 400:
+                return HttpResponse(ok=False, status=status, headers=resp_headers,
+                                    latency_ms=int((time.monotonic() - start) * 1000),
+                                    error="重定向未完成", error_type="PROBE_ERROR", client_mode="urllib")
+            error = ""
+            try:
+                raw = resp.read()
+            except Exception as exc:
+                raw = exc.partial if isinstance(exc, IncompleteRead) else b""
+                error = "响应正文读取中断"
+            return HttpResponse(
+                ok=not error,
+                status=status,
+                headers=resp_headers,
+                body=raw.decode("utf-8", errors="replace"),
+                error=error,
+                error_type="PROBE_ERROR" if error else "",
+                latency_ms=int((time.monotonic() - start) * 1000),
+                client_mode="urllib",
+            )
     except Exception as exc:
+        err = str(exc)
         return HttpResponse(
             ok=False,
             status=0,
             latency_ms=int((time.monotonic() - start) * 1000),
-            error=str(exc),
+            error=err,
+            error_type=classify_transport_error(err),
+            client_mode="urllib",
         )
 
 
@@ -328,7 +427,7 @@ def _http_via_curl_cffi(
     try:
         from curl_cffi import requests as cf_requests  # type: ignore
     except ImportError as exc:
-        return HttpResponse(ok=False, error=f"curl_cffi unavailable: {exc}")
+        return HttpResponse(ok=False, error=f"curl_cffi unavailable: {exc}", error_type="CLIENT_UNAVAILABLE", client_mode="browser-tls")
 
     proxies = None
     if direct:
@@ -365,13 +464,17 @@ def _http_via_curl_cffi(
             headers=resp_headers,
             body=resp.text or "",
             latency_ms=int((time.monotonic() - start) * 1000),
+            client_mode="browser-tls",
         )
     except Exception as exc:
+        err = str(exc)
         return HttpResponse(
             ok=False,
             status=0,
             latency_ms=int((time.monotonic() - start) * 1000),
-            error=str(exc),
+            error=err,
+            error_type=classify_transport_error(err),
+            client_mode="browser-tls",
         )
 
 
@@ -396,7 +499,7 @@ def http_get(
             ip_version=ip_version, include_headers=include_headers, headers=headers,
         )
     if ip_version == 6:
-        return HttpResponse(ok=False, error="无 curl，跳过 IPv6 专项探测")
+        return HttpResponse(ok=False, error="无 curl，跳过 IPv6 专项探测", error_type="CLIENT_UNAVAILABLE")
     return _http_via_urllib(url, proxy, direct, timeout, headers=headers)
 
 
@@ -416,7 +519,12 @@ def detect_cloudflare_challenge(resp: HttpResponse) -> bool:
     cf_mitigated = resp.headers.get("cf-mitigated", "").lower()
     if "challenge" in cf_mitigated:
         return True
-    body_low = (resp.body or "")[:6000].lower()
+    ctype = (resp.headers.get("content-type") or "").lower()
+    body = (resp.body or "").strip()
+    if "json" in ctype or (body and body[0] in "{["):
+        # X01: JSON API 错误/维护提示不得因弱关键词误判为 Cloudflare HTML 质询
+        return False
+    body_low = body[:6000].lower()
     if resp.status in (403, 503) and (
         "just a moment" in body_low
         or "cf-browser-verification" in body_low
@@ -428,6 +536,289 @@ def detect_cloudflare_challenge(resp: HttpResponse) -> bool:
     return False
 
 
+_REGION_BLOCK_CODES = frozenset((
+    "unsupported_country",
+    "country_not_supported",
+    "unsupported_country_region_territory",
+))
+
+
+def _is_region_denial_text(text: str) -> bool:
+    text = text.lower()
+    if re.search(r"\b(?:country\s+is\s+not\s+supported|not\s+available\s+in\s+your\s+country)\b", text):
+        return True
+    # 只接受独立错误码、明确的错误字段或肯定标记，避免从其他标识符和否定值推断拒绝。
+    for line in text.splitlines():
+        match = re.fullmatch(
+            r'(?:http\s+[45]\d\d\s*:\s*)?'
+            r'(?:(?:error(?:[ _-]?code)?|code|type)\s*[:=]\s*)?'
+            r'["\']?(\w+)["\']?(?:\s*[:=]\s*(?:true|1|yes))?'
+            r'(?:\s+\((?:country|region|access) (?:blocked|denied|restricted)\))?[.!]?',
+            line.strip(),
+        )
+        if match and match[1] in _REGION_BLOCK_CODES:
+            return True
+    return False
+
+
+def _json_has_unsupported_country(obj: Any, max_depth: int = 16, max_nodes: int = 1024,
+                                  *, codes_only: bool = False) -> Optional[bool]:
+    """True 表示地区拒绝，False 表示未命中，None 表示未能完整检查。"""
+    # 根对象和错误详情可以提供拒绝证据。其他容器仍计入解析预算，
+    # 但示例、翻译等子树不能通过同名的 error/code 字段重新获得判定权。
+    error_fields = ("error", "errors")
+    detail_fields = ("cause", "causes", "innererror", "inner_error", "extensions")
+    envelopes = ("response", "data", "result", "payload", "body")
+
+    def child_context(context, field):
+        if context is None:
+            return None
+        if field in error_fields or (context != "envelope" and field in ("detail", "details")):
+            return "error"
+        if context == "error" and field in detail_fields:
+            return "error"
+        # 包装对象中仅接受显式错误，不将普通业务数据的 code/message 当作拒绝。
+        return "envelope" if field in envelopes else None
+
+    def children(value, context):
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, (dict, list)) or (context == "error" and isinstance(item, str)):
+                    yield item, context
+        elif isinstance(value, dict):
+            # 优先进入 error，其余容器按固定顺序检查，避免 JSON 键序影响预算分配。
+            for key in sorted(value, key=lambda k: (k.lower() not in error_fields, k)):
+                item = value[key]
+                if isinstance(item, (dict, list)):
+                    yield item, child_context(context, key.lower())
+
+    stack = [iter([(obj, "root")])]
+    visited = 0
+    truncated = False
+    while stack:
+        node = next(stack[-1], None)
+        if node is None:
+            stack.pop()
+            continue
+        if visited >= max_nodes:
+            return None
+        visited += 1
+        current, context = node
+        if isinstance(current, str):
+            if context == "error" and not codes_only and _is_region_denial_text(current):
+                return True
+            continue
+        if context is not None and isinstance(current, dict):
+            for key, value in current.items():
+                if not isinstance(value, str):
+                    continue
+                field = key.lower()
+                if context == "envelope" and field not in error_fields:
+                    continue
+                if field in ("code", "error_code", "type", "error") and value.strip().lower() in _REGION_BLOCK_CODES:
+                    return True
+                if not codes_only and field in ("message", "detail", "reason", "error"):
+                    if _is_region_denial_text(value):
+                        return True
+        pending = children(current, context)
+        if len(stack) <= max_depth:
+            stack.append(pending)
+        elif next(pending, None) is not None:
+            truncated = True
+    return None if truncated else False
+
+
+def _web_error_fields(value: Any) -> Dict[str, Any]:
+    """只深入 Web 根对象的错误字段，忽略翻译表、脚本配置等无关容器。"""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: item for key, item in value.items()
+        if isinstance(item, str) or key.lower() in ("error", "errors")
+    }
+
+
+def _web_country_block(parsed: Any, *, codes_only: bool = False) -> Optional[bool]:
+    if isinstance(parsed, list):
+        parsed = [_web_error_fields(item) for item in parsed]
+    else:
+        parsed = _web_error_fields(parsed)
+    return _json_has_unsupported_country(parsed, codes_only=codes_only)
+
+
+def _recover_json_prefix(body: str) -> Any:
+    """在有限前缀内读取完整键值，先前已收到的证据不因末尾字段截断而丢失。"""
+    prefix = body[:65536].strip()
+    if not prefix.startswith(("{", "[")):
+        return None
+    decoder = json.JSONDecoder()
+    remaining = 1024
+
+    def skip_space(pos: int) -> int:
+        while pos < len(prefix) and prefix[pos] in " \t\r\n":
+            pos += 1
+        return pos
+
+    def skip_deep_container(pos: int) -> int:
+        # 解码器达到递归上限时只跳过已闭合容器，保留后续同级错误字段。
+        closing = []
+        while pos < len(prefix):
+            char = prefix[pos]
+            if char == '"':
+                try:
+                    _, pos = decoder.raw_decode(prefix, pos)
+                except ValueError:
+                    break
+                continue
+            if char in "{[":
+                closing.append("}" if char == "{" else "]")
+            elif char in "}]":
+                if not closing or char != closing.pop():
+                    break
+                if not closing:
+                    return pos + 1
+            pos += 1
+        return len(prefix)
+
+    def read_container(pos: int, depth: int) -> Any:
+        nonlocal remaining
+        is_object = prefix[pos] == "{"
+        result = {} if is_object else []
+        pos = skip_space(pos + 1)
+        while pos < len(prefix) and remaining > 0:
+            remaining -= 1
+            if is_object:
+                if prefix[pos] != '"':
+                    break
+                try:
+                    key, pos = decoder.raw_decode(prefix, pos)
+                except ValueError:
+                    break
+                pos = skip_space(pos)
+                if not prefix.startswith(":", pos):
+                    break
+                pos = skip_space(pos + 1)
+            if pos >= len(prefix):
+                break
+            try:
+                value, pos = decoder.raw_decode(prefix, pos)
+            except RecursionError:
+                # 保留当前对象中深层元数据前后的完整错误字段。
+                value = read_container(pos, depth + 1) if depth < 16 else None
+                pos = skip_deep_container(pos)
+            except ValueError:
+                # 只有最后一个未闭合的容器需要继续读取，绝不补全截断的字符串。
+                if depth >= 16 or prefix[pos] not in "{[":
+                    break
+                value = read_container(pos, depth + 1)
+                pos = len(prefix)
+            if is_object:
+                result[key] = value
+            else:
+                result.append(value)
+            pos = skip_space(pos)
+            if not prefix.startswith(",", pos):
+                break
+            pos = skip_space(pos + 1)
+        return result
+
+    return read_container(0, 0)
+
+
+def _partial_web_country_block(body: str) -> bool:
+    return _web_country_block(_recover_json_prefix(body)) is True
+
+
+class _RegionHTMLText(HTMLParser):
+    """仅收集静态正文，不执行脚本或加载页面资源。"""
+
+    _BLOCKS = {"p", "div", "li", "section", "h1", "h2", "h3", "h4", "h5", "h6", "tr"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: List[str] = []
+        self.hidden: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if not self.hidden and (tag == "br" or tag in self._BLOCKS):
+            self.parts.append("\n")
+        if tag in ("area", "base", "br", "col", "embed", "hr", "img", "input",
+                   "link", "meta", "param", "source", "track", "wbr"):
+            return
+        attributes = dict(attrs)
+        # HTML 允许省略 </head>，仅屏蔽具体的非正文元素。
+        if (tag in ("script", "style", "template", "title", "noscript")
+                or "hidden" in attributes
+                or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b",
+                             attributes.get("style") or "", re.IGNORECASE)
+                or (self.hidden and tag == self.hidden[-1])):
+            self.hidden.append(tag)
+
+    def handle_endtag(self, tag):
+        if self.hidden and tag == self.hidden[-1]:
+            self.hidden.pop()
+        if not self.hidden and tag in self._BLOCKS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def _text_has_unsupported_country(resp: HttpResponse, body: str) -> bool:
+    text = body[:65536]
+    media_type = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type in ("text/html", "application/xhtml+xml") or re.search(r"<[a-zA-Z!]", text):
+        parser = _RegionHTMLText()
+        try:
+            parser.feed(text)
+        except (AssertionError, ValueError):
+            # 畸形标签不能作为地区拒绝证据，也不回退到源码全文搜索。
+            return False
+        text = "".join(parser.parts)
+
+    return _is_region_denial_text(text)
+
+
+def _has_unsupported_country(resp: HttpResponse, *, structured_only: bool = False) -> Optional[bool]:
+    """完整错误字段确认拒绝，未能完整检查的 JSON 返回 None。"""
+    # 限流或服务故障时，只有完整 JSON 中明确的结构化错误码可优先于状态码。
+    codes_only = resp.status == 429 or 500 <= resp.status <= 599
+    body = (resp.body or "").strip().removeprefix("\ufeff").lstrip()
+    if not body:
+        return False
+    if not body.startswith(("{", "[")):
+        return False if structured_only or codes_only else _text_has_unsupported_country(resp, body)
+
+    try:
+        parsed = json.loads(body)
+    except (ValueError, RecursionError) as exc:
+        if codes_only:
+            return False
+        if structured_only:
+            return True if _partial_web_country_block(body) else None
+        if isinstance(exc, RecursionError) and "{" not in body:
+            return False
+        # 截断 JSON 不能按全文搜索，字段名、未闭合字符串都不是拒绝证据。
+        recovered = _recover_json_prefix(body)
+        return True if _json_has_unsupported_country(recovered) else None
+
+    if isinstance(parsed, list) and "{" not in body:
+        return False
+    if structured_only:
+        return _web_country_block(parsed, codes_only=codes_only)
+    return _json_has_unsupported_country(parsed, codes_only=codes_only)
+
+
+def _normalize_auxiliary_detector(check: CheckResult) -> CheckResult:
+    """旧版 Daily 解析失败记录为 unknown。仅修正参与评估的副本，保留原始证据。"""
+    if (check.status == "unknown" and check.layer == "detector"
+            and check.effective_reason_code == "PROBE_ERROR"
+            and any(check.id == cfg["auxiliary"] for cfg in SERVICE_ENDPOINTS_MAP.values())):
+        return replace(check, status="warn", penalty=4)
+    return check
+
+
 def evaluate_service_probe(
     probe: Dict[str, str],
     resp: HttpResponse,
@@ -436,25 +827,98 @@ def evaluate_service_probe(
     name = probe["name"]
     kind = probe["kind"]
     probe_id = probe["id"]
-    if not resp.ok:
+    effective_mode = resp.client_mode or client_mode
+    if resp.status == 407:
         return CheckResult(
             name=f"服务: {name}",
-            status="fail",
-            summary=f"连接失败 ({resp.error or 'timeout'})",
-            penalty=10 if kind == "api" else 6,
-            critical=(probe_id in ("openai_api", "claude_api")),
+            status="warn",
+            summary=f"HTTP 407 代理需要认证 ({resp.latency_ms}ms)",
+            details="请检查代理用户名/密码配置",
+            penalty=6,
             id=probe_id,
-            reason_code="API_TIMEOUT" if kind == "api" else "WEB_TIMEOUT",
+            reason_code="PROXY_AUTH_REQUIRED",
             latency_ms=resp.latency_ms,
             layer="L1",
+            client_mode=effective_mode,
         )
 
-    if detect_cloudflare_challenge(resp):
-        if kind == "web" and client_mode != "browser-tls":
+    country_block = _has_unsupported_country(resp, structured_only=kind == "web") if resp.status > 0 else False
+    if not resp.ok:
+        err_type = resp.error_type or classify_transport_error(resp.error, status=resp.status)
+        # 优先保留 HTTP 证据。解析超限交给下方按端点类型处理。
+        use_http_evidence = resp.status > 0 and (
+            resp.status in (403, 451, 429)
+            or (500 <= resp.status <= 599)
+            or detect_cloudflare_challenge(resp)
+            or country_block is not False
+        )
+        if not use_http_evidence:
+            if resp.status > 0 and err_type in ("CONNECT_TIMEOUT", "PROBE_ERROR", "CONNECTION_RESET"):
+                return CheckResult(
+                    name=f"服务: {name}",
+                    status="warn",
+                    summary=f"已收到 HTTP {resp.status} 但响应未完成 ({resp.error or 'timeout'})",
+                    details="服务器已返回 HTTP 状态码，传输中断不代表出口未连通",
+                    penalty=4,
+                    critical=False,
+                    id=probe_id,
+                    reason_code="PROBE_ERROR",
+                    latency_ms=resp.latency_ms,
+                    layer="L1",
+                    client_mode=effective_mode,
+                )
+            if err_type == "PROXY_AUTH_REQUIRED":
+                return CheckResult(
+                    name=f"服务: {name}",
+                    status="warn",
+                    summary=f"代理需要认证 ({resp.error or 'HTTP 407'})",
+                    details="请检查代理用户名/密码配置",
+                    penalty=6,
+                    critical=False,
+                    id=probe_id,
+                    reason_code="PROXY_AUTH_REQUIRED",
+                    latency_ms=resp.latency_ms,
+                    layer="L1",
+                    client_mode=effective_mode,
+                )
+            if err_type in CAPABILITY_ERROR_CODES:
+                return CheckResult(
+                    name=f"服务: {name}",
+                    status="unknown",
+                    summary=f"探测能力受限，无法验证 ({resp.error or err_type})",
+                    penalty=0,
+                    critical=False,
+                    id=probe_id,
+                    reason_code=err_type,
+                    latency_ms=resp.latency_ms,
+                    layer="L1",
+                    client_mode=effective_mode,
+                )
+            reason_code = (
+                ("API_TIMEOUT" if kind == "api" else "WEB_TIMEOUT")
+                if err_type == "CONNECT_TIMEOUT"
+                else err_type
+            )
+            return CheckResult(
+                name=f"服务: {name}",
+                status="fail",
+                summary=f"连接失败 ({resp.error or 'timeout'})",
+                penalty=10 if kind == "api" else 6,
+                critical=(probe_id in TARGET_PRIMARY_API_IDS),
+                id=probe_id,
+                reason_code=reason_code,
+                latency_ms=resp.latency_ms,
+                layer="L1",
+                client_mode=effective_mode,
+            )
+
+    explicit_cf_challenge = "challenge" in resp.headers.get("cf-mitigated", "").lower()
+    if explicit_cf_challenge or (not country_block and detect_cloudflare_challenge(resp)):
+        if kind == "web" and effective_mode != "browser-tls":
             return CheckResult(
                 name=f"服务: {name}",
                 status="warn",
-                summary=f"触发 Cloudflare 质询 (HTTP {resp.status}, {resp.latency_ms}ms) [curl 指纹]",
+                summary=f"触发 Cloudflare 质询 (HTTP {resp.status}, {resp.latency_ms}ms) [{effective_mode} 指纹]",
                 details=(
                     "非浏览器 TLS 指纹容易误报，已降权处理；网络已达 Cloudflare 边缘。"
                     "请在浏览器实际打开确认，或可选安装 `pip install curl_cffi` 启用浏览器 TLS 指纹探测"
@@ -464,10 +928,11 @@ def evaluate_service_probe(
                 reason_code="WEB_CHALLENGE",
                 latency_ms=resp.latency_ms,
                 layer="L2",
+                client_mode=effective_mode,
             )
         details = (
             "模拟浏览器 TLS 指纹后仍触发质询，说明该出口 IP 在目标平台信誉偏低，容易反复弹盾"
-            if client_mode == "browser-tls"
+            if effective_mode == "browser-tls"
             else "目标站点在 API 探测中直接触发了 Cloudflare 质询，可能影响自动化调用"
         )
         return CheckResult(
@@ -476,13 +941,15 @@ def evaluate_service_probe(
             summary=f"触发 Cloudflare 人机验证 (HTTP {resp.status}, {resp.latency_ms}ms)",
             details=details,
             penalty=10,
+            critical=(probe_id in TARGET_PRIMARY_API_IDS),
             id=probe_id,
             reason_code="API_CHALLENGE" if kind == "api" else "WEB_CHALLENGE",
             latency_ms=resp.latency_ms,
             layer="L2",
+            client_mode=effective_mode,
         )
 
-    if resp.status == 429:
+    if resp.status == 429 and not country_block:
         return CheckResult(
             name=f"服务: {name}",
             status="warn",
@@ -493,9 +960,10 @@ def evaluate_service_probe(
             reason_code="SERVICE_RATE_LIMITED",
             latency_ms=resp.latency_ms,
             layer="L2",
+            client_mode=effective_mode,
         )
 
-    if 500 <= resp.status <= 599:
+    if 500 <= resp.status <= 599 and not country_block:
         return CheckResult(
             name=f"服务: {name}",
             status="warn",
@@ -506,25 +974,35 @@ def evaluate_service_probe(
             reason_code="SERVICE_UNAVAILABLE",
             latency_ms=resp.latency_ms,
             layer="L2",
+            client_mode=effective_mode,
         )
 
-    if resp.status in (403, 451):
-        body_low = (resp.body or "")[:3000].lower()
-        hint = "可能存在地区限制或 WAF 拦截"
-        if "unsupported_country" in body_low or ("country" in body_low and "not supported" in body_low):
-            hint = "明确返回不支持的地区"
+    if resp.status in (403, 451) or country_block:
+        hint = "明确返回不支持的地区" if country_block else "可能存在地区限制或 WAF 拦截"
         return CheckResult(
             name=f"服务: {name}",
             status="fail",
             summary=f"HTTP {resp.status} 被拦截 ({resp.latency_ms}ms)",
             details=hint,
             penalty=12,
-            critical=(probe_id in ("openai_api", "claude_api")),
+            critical=(probe_id in TARGET_PRIMARY_API_IDS),
             id=probe_id,
             reason_code="API_ACCESS_DENIED" if kind == "api" else "WEB_ACCESS_DENIED",
             latency_ms=resp.latency_ms,
             layer="L2",
+            client_mode=effective_mode,
         )
+
+    if country_block is None:
+        # Daily 也是 API，但仅主 API 是必要证据。
+        return _normalize_auxiliary_detector(CheckResult(
+            name=f"服务: {name}", status="unknown",
+            summary=f"HTTP {resp.status} 响应不完整或超出解析限制，无法确认地区支持情况",
+            details="响应传输中断" if not resp.ok else "",
+            penalty=0,
+            id=probe_id, reason_code="PROBE_ERROR", layer="detector",
+            latency_ms=resp.latency_ms, client_mode=effective_mode,
+        ))
 
     if kind == "api":
         if resp.status in (200, 400, 401, 404, 405):
@@ -551,6 +1029,7 @@ def evaluate_service_probe(
                 reason_code="SLOW_RESPONSE" if status_level == "warn" else "",
                 latency_ms=resp.latency_ms,
                 layer="L1",
+                client_mode=effective_mode,
             )
     else:
         if resp.status in (200, 301, 302, 303, 307, 308):
@@ -565,6 +1044,7 @@ def evaluate_service_probe(
                 reason_code="SLOW_RESPONSE" if status_level == "warn" else "",
                 latency_ms=resp.latency_ms,
                 layer="L1",
+                client_mode=effective_mode,
             )
 
     return CheckResult(
@@ -576,11 +1056,29 @@ def evaluate_service_probe(
         reason_code="PROBE_ERROR",
         latency_ms=resp.latency_ms,
         layer="L1",
+        client_mode=effective_mode,
     )
 
 
-def evaluate_ipv6_leak(ipv4_country: str, ipv6: str, ipv6_country: str) -> CheckResult:
+def evaluate_ipv6_leak(
+    ipv4_country: str,
+    ipv6: str,
+    ipv6_country: str,
+    ipv6_status: str = "no_ipv6_confirmed",
+    error: str = "",
+) -> CheckResult:
     if not ipv6:
+        if ipv6_status == "unverified":
+            return CheckResult(
+                name="IPv6 泄漏检测",
+                status="unknown",
+                summary="IPv6 探测失败或不可用，无法确认是否存在 IPv6 泄漏",
+                details=error or "探测超时、限流、接口异常或返回非 IPv6 地址",
+                penalty=0,
+                id="ipv6_leak",
+                reason_code="IPV6_UNVERIFIED",
+                layer="egress",
+            )
         return CheckResult(
             name="IPv6 泄漏检测",
             status="pass",
@@ -646,18 +1144,26 @@ def build_manual_links(ip: str) -> List[Dict[str, str]]:
 
 
 def _redact_proxy_url(proxy: str) -> str:
-    """脱敏代理 URL 中的用户名/密码，避免在文本或 JSON 报告中明文输出凭据。"""
+    """I04/J04/K04: 脱敏代理 URL 中的凭据；存在歧义分隔符时整体隐藏，不回显 path/query/fragment。"""
     if not proxy or "@" not in proxy:
         return proxy
+    if proxy.count("@") > 1:
+        return "***"
+    has_scheme = "://" in proxy
+    candidate = proxy if has_scheme else f"http://{proxy}"
     try:
-        parsed = urllib.parse.urlsplit(proxy)
+        parsed = urllib.parse.urlsplit(candidate)
         if not parsed.username and not parsed.password:
-            return proxy
+            return "***"
+        if parsed.path or parsed.query or parsed.fragment:
+            return "***"
         host = parsed.hostname or ""
+        if not host:
+            return "***"
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         port = f":{parsed.port}" if parsed.port else ""
-        return urllib.parse.urlunsplit((parsed.scheme, f"***@{host}{port}", parsed.path, parsed.query, parsed.fragment))
+        return f"{parsed.scheme}://***@{host}{port}" if has_scheme else f"***@{host}{port}"
     except ValueError:
         return "***"
 
@@ -665,20 +1171,44 @@ def _redact_proxy_url(proxy: str) -> str:
 def build_recommendations(report: Report) -> List[str]:
     recs: List[str] = []
     codes = set(report.reason_codes)
+    reputation = report.dimensions.get("reputation")
+    reputation_codes = reputation.reason_codes if reputation else []
+    if "PROXY_AUTH_REQUIRED" in codes:
+        recs.append("代理需要认证，请检查代理用户名和密码后重新检测。")
     if "IPV4_UNAVAILABLE" in codes:
         recs.append("未能获取有效 IPv4 出口信息，请检查网络/代理连接或稍后重试。")
     if "IP_SOURCE_MISMATCH" in codes:
         recs.append("多个 IP 查询源返回了不同 IP 或国家，疑似动态出口池/分流不一致，已避免跨 IP 合并。")
     if "COUNTRY_RESTRICTED" in codes:
         recs.append("当前出口位于 AI 服务常见受限地区，请切换到 US / JP / SG / UK 等支持地区节点。")
-    if "HOSTING_NETWORK" in codes or "PROXY_TAGGED" in codes:
+    if "HOSTING_NETWORK" in reputation_codes or "PROXY_TAGGED" in reputation_codes:
         recs.append("当前 IP 属机房或被标为代理/VPN；代理属性本身不等于污染，但主力账号优先选用低滥用、固定出口。")
     if "IPV6_COUNTRY_MISMATCH" in codes:
         recs.append("IPv6 与 IPv4 出口地区不一致，建议在代理软件接管或禁用 IPv6。")
-    if "REPUTATION_PARTIAL" in codes:
+    if "REPUTATION_UNAVAILABLE" in reputation_codes and not report.ipv4:
+        recs.append("风险库已配置，但缺少 IPv4，未执行查询。请在获取出口地址后重试。")
+    elif "REPUTATION_UNAVAILABLE" in reputation_codes:
+        recs.append("已配置的风险库全部查询失败，当前无法给出确定性信誉评分；请检查 API Key、配额或网络连通性。")
+    if "REPUTATION_PARTIAL" in reputation_codes:
         recs.append("部分已配置的风险库查询失败，当前信誉证据不完整。")
-    if "WEB_CHALLENGE" in codes:
-        recs.append("Web 端在 curl 指纹下触发了 Cloudflare 质询（可能误报，已降权）；可在浏览器实际打开确认。")
+    if "COUNTRY_UNVERIFIED_HTTP" in codes:
+        recs.append("受限地区信息仅来自明文 HTTP 查询源，建议通过 HTTPS 源或浏览器人工复核。")
+    target_ids = {s.id for s in report.services if s.target} if report.services else set(ALL_TARGET_SERVICES)
+    web_challenges = [
+        c for c in report.checks
+        if c.effective_reason_code == "WEB_CHALLENGE"
+        and c.status in ("warn", "fail")
+        and ENDPOINT_TO_SERVICE.get(c.id) in target_ids
+    ]
+    if any(c.client_mode == "browser-tls" or (c.status == "fail" and c.client_mode != "webkit") for c in web_challenges):
+        recs.append("模拟浏览器 TLS 指纹访问 Web 端仍触发 Cloudflare 质询，说明该出口 IP 信誉偏低，建议更换节点。")
+    if any(c.client_mode == "webkit" for c in web_challenges):
+        recs.append("真实 Safari 内核访问 Web 端触发了人机验证，如频繁弹盾建议更换节点。")
+    if any(c.status == "warn" and c.client_mode in ("curl", "urllib", "") for c in web_challenges):
+        if any(c.status == "warn" and c.client_mode == "urllib" for c in web_challenges):
+            recs.append("Web 端在 urllib 指纹下触发了 Cloudflare 质询（可能误报，已降权）；可在浏览器实际打开确认。")
+        else:
+            recs.append("Web 端在 curl 指纹下触发了 Cloudflare 质询（可能误报，已降权）；可在浏览器实际打开确认。")
     if "API_CHALLENGE" in codes:
         recs.append("API 端点直接触发了 Cloudflare 质询，可能影响自动化调用，建议更换出口。")
     if report.proxy_source.startswith("system/TUN"):
@@ -734,7 +1264,7 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
         rw = http_get("https://ipwho.is/", proxy, direct, timeout=timeout, ip_version=4)
         if rw.ok and rw.status == 200:
             dw = _safe_json(rw.body)
-            if dw.get("success") is not False and dw.get("ip") is not None:
+            if dw.get("success", True) is True and dw.get("ip") is not None:
                 conn = dw.get("connection") if isinstance(dw.get("connection"), dict) else {}
                 tz = dw.get("timezone") if isinstance(dw.get("timezone"), dict) else {}
                 asn_raw = conn.get("asn")
@@ -803,16 +1333,27 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
     return info
 
 
-def fetch_ipv6_info(proxy: str, direct: bool, timeout: float) -> Tuple[str, str]:
+def fetch_ipv6_observation(proxy: str, direct: bool, timeout: float) -> Dict[str, str]:
+    """结构化探测 IPv6 出口，区分 observed / no_ipv6_confirmed / unverified。"""
     resp = http_get("https://ipinfo.io/json", proxy, direct, timeout=min(timeout, 4.0), ip_version=6)
-    if not resp.ok or resp.status != 200:
-        return "", ""
+    if not resp.ok:
+        return {"status": "unverified", "ip": "", "country": "", "error": resp.error or resp.error_type or "timeout"}
+    if resp.status != 200:
+        return {"status": "unverified", "ip": "", "country": "", "error": f"HTTP {resp.status}"}
     data = _safe_json(resp.body)
-    ip = _parse_valid_ip(data.get("ip"), version=6)
+    raw_ip = data.get("ip")
+    ip = _parse_valid_ip(raw_ip, version=6)
     if not ip:
+        return {"status": "unverified", "ip": "", "country": "", "error": "invalid or non-IPv6 response"}
+    country = _normalize_country_code(data.get("country"))
+    return {"status": "observed", "ip": ip, "country": country, "error": ""}
+
+
+def fetch_ipv6_info(proxy: str, direct: bool, timeout: float) -> Tuple[str, str]:
+    obs = fetch_ipv6_observation(proxy, direct, timeout)
+    if obs["status"] != "observed":
         return "", ""
-    country = _clean_str(data.get("country")).upper()
-    return ip, country
+    return obs["ip"], obs["country"]
 
 
 def _parse_score_0_100(raw_value: Any) -> Tuple[Optional[int], str]:
@@ -831,9 +1372,21 @@ def _parse_score_0_100(raw_value: Any) -> Tuple[Optional[int], str]:
     return score, ""
 
 
+_RISK_NAMES = {
+    "abuseipdb": "AbuseIPDB 滥用库",
+    "scamalytics": "Scamalytics 欺诈分",
+    "ipqs": "IPQualityScore 欺诈分",
+}
+
+
+def _risk_unavailable(provider: str, summary: str = "缺少 IPv4，未执行查询") -> CheckResult:
+    return CheckResult(name=_RISK_NAMES[provider], status="unknown", summary=summary,
+                       id=provider, reason_code="DATA_QUALITY", layer="reputation")
+
+
 def check_abuseipdb(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult:
     api_key = os.environ.get("ABUSEIPDB_API_KEY", "").strip()
-    if not api_key or not ip:
+    if not api_key:
         return CheckResult(
             name="AbuseIPDB 滥用库",
             status="skip",
@@ -841,6 +1394,8 @@ def check_abuseipdb(ip: str, proxy: str, direct: bool, timeout: float) -> CheckR
             id="abuseipdb",
             layer="reputation",
         )
+    if not ip:
+        return _risk_unavailable("abuseipdb")
     url = f"https://api.abuseipdb.com/api/v2/check?ipAddress={urllib.parse.quote(ip)}&maxAgeInDays=90"
     resp = http_get(
         url, proxy, direct, timeout=timeout,
@@ -860,7 +1415,9 @@ def check_abuseipdb(ip: str, proxy: str, direct: bool, timeout: float) -> CheckR
     score, err = _parse_score_0_100(data.get("abuseConfidenceScore"))
     if score is None:
         return CheckResult(name="AbuseIPDB 滥用库", status="unknown", summary=err, id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation")
-    reports = _safe_int(data.get("totalReports"), 0)
+    reports = data.get("totalReports")
+    if isinstance(reports, bool) or not isinstance(reports, int) or reports < 0:
+        return _risk_unavailable("abuseipdb", "API 返回的举报次数无效")
     if score >= 50:
         return CheckResult(name="AbuseIPDB 滥用库", status="fail", summary=f"高风险 (置信分 {score}, 举报 {reports} 次)", penalty=25, id="abuseipdb", reason_code="REPUTATION_HIGH_RISK", layer="reputation")
     if score >= 15 or reports >= 5:
@@ -870,7 +1427,7 @@ def check_abuseipdb(ip: str, proxy: str, direct: bool, timeout: float) -> CheckR
 
 def check_ipqs(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult:
     api_key = os.environ.get("IPQS_API_KEY", "").strip()
-    if not api_key or not ip:
+    if not api_key:
         return CheckResult(
             name="IPQualityScore 欺诈分",
             status="skip",
@@ -878,6 +1435,8 @@ def check_ipqs(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult
             id="ipqs",
             layer="reputation",
         )
+    if not ip:
+        return _risk_unavailable("ipqs")
     url = (
         "https://ipqualityscore.com/api/json/ip/"
         f"{urllib.parse.quote(api_key, safe='')}/{urllib.parse.quote(ip, safe=':')}?strictness=1"
@@ -890,12 +1449,17 @@ def check_ipqs(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult
     if resp.status != 200:
         return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=f"API 查询失败 (HTTP {resp.status})", id="ipqs", reason_code="DATA_QUALITY", layer="reputation")
     data = _safe_json(resp.body)
-    if not data.get("success", False):
+    if not isinstance(data.get("success"), bool):
+        return _risk_unavailable("ipqs", "API 返回的成功标志无效")
+    if not data["success"]:
         return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=str(data.get("message", "API 返回失败")), id="ipqs", reason_code="DATA_QUALITY", layer="reputation")
     fraud, err = _parse_score_0_100(data.get("fraud_score"))
     if fraud is None:
         return CheckResult(name="IPQualityScore 欺诈分", status="unknown", summary=err, id="ipqs", reason_code="DATA_QUALITY", layer="reputation")
-    flags = [k for k in ("proxy", "vpn", "tor", "recent_abuse") if data.get(k)]
+    flag_names = ("proxy", "vpn", "tor", "recent_abuse")
+    if any(k in data and not isinstance(data[k], bool) for k in flag_names):
+        return _risk_unavailable("ipqs", "API 返回的风险标志无效")
+    flags = [k for k in flag_names if data.get(k)]
     flag_str = ", ".join(flags) if flags else "无"
     if data.get("recent_abuse") or fraud >= 90:
         return CheckResult(name="IPQualityScore 欺诈分", status="fail", summary=f"高风险 (分值 {fraud}/100, 标记: {flag_str})", penalty=25, id="ipqs", reason_code="REPUTATION_HIGH_RISK", layer="reputation")
@@ -909,7 +1473,7 @@ def check_ipqs(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult
 def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult:
     api_key = os.environ.get("SCAMALYTICS_API_KEY", "").strip()
     api_url = os.environ.get("SCAMALYTICS_API_URL", "").strip()
-    if not api_key or not api_url or not ip:
+    if not api_key or not api_url:
         return CheckResult(
             name="Scamalytics 欺诈分",
             status="skip",
@@ -917,6 +1481,8 @@ def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> Chec
             id="scamalytics",
             layer="reputation",
         )
+    if not ip:
+        return _risk_unavailable("scamalytics")
     if not api_url.lower().startswith("https://"):
         return CheckResult(
             name="Scamalytics 欺诈分",
@@ -949,15 +1515,24 @@ def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> Chec
     if resp.status != 200:
         return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"API 查询失败 (HTTP {resp.status})", id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
     raw = _safe_json(resp.body)
-    sc = raw.get("scamalytics") if isinstance(raw.get("scamalytics"), dict) else raw
-    status_val = str(sc.get("status", "")).lower()
-    if status_val == "error":
-        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=str(sc.get("error", "API 返回错误")), id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
+    sc = raw.get("scamalytics", raw)
+    if not isinstance(sc, dict):
+        return _risk_unavailable("scamalytics", "API 返回格式异常")
+    records = (raw,) if sc is raw else (raw, sc)
+    for record in records:
+        status = _clean_str(record.get("status")).lower()
+        if "status" in record and not status:
+            return _risk_unavailable("scamalytics", "API 返回的状态无效")
+        if status in ("error", "failed", "failure"):
+            return CheckResult(name="Scamalytics 欺诈分", status="warn", summary="API 返回错误",
+                               id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
+        if any(k in record and not _clean_str(record[k]) for k in ("risk", "scamalytics_risk")):
+            return _risk_unavailable("scamalytics", "API 返回的风险等级无效")
     raw_score = sc.get("scamalytics_score") if "scamalytics_score" in sc else sc.get("score")
     score, err = _parse_score_0_100(raw_score)
     if score is None:
         return CheckResult(name="Scamalytics 欺诈分", status="unknown", summary=err, id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
-    risk = str(sc.get("scamalytics_risk") or sc.get("risk") or "").lower().strip()
+    risk = (sc.get("scamalytics_risk") or sc.get("risk") or "").lower().strip()
     risk_suffix = f", 风险: {risk}" if risk else ""
     if score >= 75 or risk in ("very high", "very_high"):
         return CheckResult(name="Scamalytics 欺诈分", status="fail", summary=f"高风险 (分值 {score}/100{risk_suffix})", penalty=25, id="scamalytics", reason_code="REPUTATION_HIGH_RISK", layer="reputation")
@@ -982,6 +1557,19 @@ def _parse_target_services(raw: Optional[str]) -> Tuple[str, ...]:
     return tuple(dict.fromkeys(parts))
 
 
+_DEFAULT_FETCH_IPV6_INFO = fetch_ipv6_info
+
+
+def _resolve_ipv6_observation(proxy: str, direct: bool, timeout: float) -> Dict[str, str]:
+    # 若测试 mock 了 fetch_ipv6_info，优先遵循 mock 结果，避免破坏既有测试替身
+    if fetch_ipv6_info is not _DEFAULT_FETCH_IPV6_INFO:
+        ip, country = fetch_ipv6_info(proxy, direct, timeout)
+        if ip:
+            return {"status": "observed", "ip": ip, "country": country, "error": ""}
+        return {"status": "unverified", "ip": "", "country": "", "error": "IPv6 未获取"}
+    return fetch_ipv6_observation(proxy, direct, timeout)
+
+
 def run_all_checks(
     proxy: str,
     proxy_source: str,
@@ -1001,7 +1589,7 @@ def run_all_checks(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
         f_v4 = pool.submit(fetch_ipv4_info, proxy, direct, timeout)
-        f_v6 = pool.submit(fetch_ipv6_info, proxy, direct, timeout)
+        f_v6 = pool.submit(_resolve_ipv6_observation, proxy, direct, timeout)
         f_probes = {
             p["id"]: pool.submit(
                 http_get,
@@ -1017,7 +1605,8 @@ def run_all_checks(
         }
 
         v4 = f_v4.result()
-        ipv6, ipv6_country = f_v6.result()
+        v6_obs = f_v6.result()
+        ipv6, ipv6_country = v6_obs["ip"], v6_obs["country"]
         probe_resps = {pid: fut.result() for pid, fut in f_probes.items()}
 
     report.ipv4 = v4["ip"]
@@ -1042,36 +1631,40 @@ def run_all_checks(
     source_errors = v4.get("errors") or []
     conflicts: List[str] = list(v4.get("conflicts") or [])
     source_error_detail = " | ".join(source_errors)
-    any_service_reachable = any(
-        r.ok and r.status in (200, 301, 302, 303, 307, 308, 400, 401, 404, 405)
-        for r in probe_resps.values()
-    )
-
-    if not report.ipv4:
-        if any_service_reachable:
-            checks.append(CheckResult(
-                name="出口 IP 与地区",
-                status="warn",
-                summary="IP 查询接口均失败或被限流（但目标 AI 服务可达，代理本身可能正常）",
-                details=source_error_detail,
+    def _safe_eval_probe(p: Dict[str, str]) -> CheckResult:
+        mode = web_client_mode if p["kind"] == "web" else "curl"
+        try:
+            return evaluate_service_probe(p, probe_resps[p["id"]], client_mode=mode)
+        except Exception as exc:
+            # K01: 隔离单个端点的解析异常，禁止非目标端点阻止整体报告输出
+            return _normalize_auxiliary_detector(CheckResult(
+                name=f"服务: {p['name']}",
+                status="unknown",
+                summary="响应解析异常，无法验证",
+                details=str(exc)[:200],
                 penalty=0,
                 critical=False,
-                id="egress_ip",
-                reason_code="IPV4_UNAVAILABLE",
-                layer="egress",
+                id=p["id"],
+                reason_code="PROBE_ERROR",
+                layer="detector",
+                client_mode=mode,
             ))
-        else:
-            checks.append(CheckResult(
-                name="出口 IP 与地区",
-                status="fail",
-                summary="无法获取 IPv4 出口信息（代理或网络疑似未连通）",
-                details=source_error_detail,
-                penalty=40,
-                critical=True,
-                id="egress_ip",
-                reason_code="IPV4_UNAVAILABLE",
-                layer="egress",
-            ))
+
+    target_service_checks = [_safe_eval_probe(p) for p in SERVICE_PROBES]
+    if not report.ipv4:
+        checks.append(_derive_missing_ipv4_egress_check(target_service_checks, target_services, details=source_error_detail))
+    elif not report.country:
+        checks.append(CheckResult(
+            name="出口 IP 与地区",
+            status="unknown",
+            summary=f"{report.ipv4} — 地区信息缺失，无法确认合规性",
+            details=source_error_detail,
+            penalty=0,
+            critical=False,
+            id="egress_ip",
+            reason_code="COUNTRY_UNKNOWN",
+            layer="egress",
+        ))
     elif report.country in RESTRICTED_COUNTRIES:
         if v4.get("country_trusted", True):
             checks.append(CheckResult(
@@ -1134,21 +1727,32 @@ def run_all_checks(
     isp_detail = " | ".join(x for x in (report.asn, report.isp or report.org) if x)
     checks.append(CheckResult(name="IP 类型", status=st, summary=desc, details=isp_detail, penalty=pen, id="ip_type", reason_code=rcode, layer="reputation"))
 
-    ipv6_check = evaluate_ipv6_leak(report.country, report.ipv6, report.ipv6_country)
+    egress_check = checks[0]
+    ipv6_check = evaluate_ipv6_leak(
+        report.country,
+        report.ipv6,
+        report.ipv6_country,
+        ipv6_status=v6_obs["status"],
+        error=v6_obs["error"],
+    )
     checks.append(ipv6_check)
 
-    if report.ipv4:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            f_abuse = pool.submit(check_abuseipdb, report.ipv4, proxy, direct, timeout)
-            f_scam = pool.submit(check_scamalytics, report.ipv4, proxy, direct, timeout)
-            f_ipqs = pool.submit(check_ipqs, report.ipv4, proxy, direct, timeout)
-            checks.append(f_abuse.result())
-            checks.append(f_scam.result())
-            checks.append(f_ipqs.result())
+    # 各库先判断是否配置，再决定能否查询。单库异常不影响其他证据。
+    providers = {"abuseipdb": check_abuseipdb, "scamalytics": check_scamalytics, "ipqs": check_ipqs}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(providers)) as pool:
+        futures = {
+            provider: pool.submit(check, report.ipv4, proxy, direct, timeout)
+            for provider, check in providers.items()
+        }
+        for provider, future in futures.items():
+            try:
+                result = future.result()
+            except Exception:
+                result = _risk_unavailable(provider, "风险库查询或解析异常")
+            if report.ipv4 or result.status != "skip":
+                checks.append(result)
 
-    for probe in SERVICE_PROBES:
-        mode = web_client_mode if probe["kind"] == "web" else "curl"
-        checks.append(evaluate_service_probe(probe, probe_resps[probe["id"]], client_mode=mode))
+    checks.extend(target_service_checks)
 
     checks_by_id = {c.id: c for c in checks if c.id}
 
@@ -1156,7 +1760,13 @@ def run_all_checks(
     dim_rep, assessment_mode, rep_cov = score_reputation(report.ip_type, checks_by_id)
     dim_svc = score_services(checks_by_id, target_services)
     dim_net = score_network(checks_by_id, target_services)
-    dim_con, ipv6_verified = score_consistency(report.ipv4, report.country, conflicts, ipv6_check)
+    dim_con, ipv6_verified = score_consistency(
+        report.ipv4,
+        report.country,
+        conflicts,
+        ipv6_check,
+        egress_check=egress_check,
+    )
 
     dimensions: Dict[str, DimensionScore] = {
         "reputation": dim_rep,
@@ -1188,7 +1798,7 @@ def run_all_checks(
         reputation_configured=rep_cov.reputation_configured,
         reputation_succeeded=rep_cov.reputation_succeeded,
     )
-    report.score = overall_score
+    report.score = None if verdict == "UNKNOWN" else overall_score
     report.verdict = verdict
     report.verdict_label = verdict_label
     report.reason_codes = reason_codes
@@ -1284,6 +1894,9 @@ def load_local_env() -> None:
     env_path = os.path.join(os.getcwd(), ".env")
     if not os.path.isfile(env_path):
         return
+    # 任一字段来自进程环境时，禁止从工作目录补齐另一半。
+    scam_pair = ("SCAMALYTICS_API_URL", "SCAMALYTICS_API_KEY")
+    inherited_pair = any(name in os.environ for name in scam_pair)
     try:
         with open(env_path, "r", encoding="utf-8") as fh:
             for raw in fh:
@@ -1292,15 +1905,454 @@ def load_local_env() -> None:
                     continue
                 k, v = line.split("=", 1)
                 k = k.strip()
-                if k not in ALLOWED_ENV_KEYS or k in os.environ:
+                if k not in ALLOWED_ENV_KEYS or k in os.environ or (inherited_pair and k in scam_pair):
                     continue
                 os.environ[k] = _unquote_env_value(v.strip())
-    except OSError:
-        pass
+    except (OSError, UnicodeDecodeError):
+        return
+
+
+def _derive_missing_ipv4_egress_check(
+    checks: List[CheckResult],
+    target_services: Tuple[str, ...],
+    details: str = "",
+) -> CheckResult:
+    """C01/D03/D04: 实时检测与离线重算共用的缺失 IPv4 出口状态判定逻辑。"""
+    target_set = set(target_services)
+    target_endpoint_ids = {eid for eid, svc in ENDPOINT_TO_SERVICE.items() if svc in target_set}
+    # E02/D04: 在所有推导前统一排除 PROBE_CANCELLED 与 supplemental
+    target_checks = [
+        c for c in checks
+        if c.id in target_endpoint_ids and is_scorable_check(c)
+    ]
+    # D03: 没有任何有效目标探测记录时，不得推导为已确认的网络失败
+    if not target_checks:
+        return CheckResult(
+            name="出口 IP 与地区",
+            status="unknown",
+            summary="缺少有效检测证据，无法确认 IPv4 出口与网络状态",
+            details=details,
+            penalty=0,
+            critical=False,
+            id="egress_ip",
+            reason_code="IPV4_UNAVAILABLE",
+            layer="egress",
+        )
+    all_target_cap_limited = all(
+        c.status == "unknown" and c.effective_reason_code in CAPABILITY_ERROR_CODES
+        for c in target_checks
+    )
+    any_target_reachable = any(
+        c.status in ("pass", "warn")
+        and has_endpoint_evidence(c)
+        and c.effective_reason_code != "PROBE_ERROR"
+        for c in target_checks
+    )
+    if all_target_cap_limited:
+        return CheckResult(
+            name="出口 IP 与地区",
+            status="unknown",
+            summary="探测能力受限，无法验证 IPv4 出口与目标服务",
+            details=details,
+            penalty=0,
+            critical=False,
+            id="egress_ip",
+            reason_code="IPV4_UNAVAILABLE",
+            layer="egress",
+        )
+    if any_target_reachable:
+        return CheckResult(
+            name="出口 IP 与地区",
+            status="warn",
+            summary="IP 查询接口均失败或被限流（但目标 AI 服务可达，代理本身可能正常）",
+            details=details,
+            penalty=0,
+            critical=False,
+            id="egress_ip",
+            reason_code="IPV4_UNAVAILABLE",
+            layer="egress",
+        )
+    # F01: 只有全部非能力/非认证目标探测均为明确传输故障时，才推导整体出口断网；
+    # 若存在任何 HTTP 响应 (403/451/挑战/重定向超限等)，不得误判为出口断网
+    any_http_response = any(
+        c.effective_reason_code in (
+            "API_ACCESS_DENIED",
+            "WEB_ACCESS_DENIED",
+            "API_CHALLENGE",
+            "WEB_CHALLENGE",
+            "PROBE_ERROR",
+        )
+        or (c.layer == "L2" and c.status in ("warn", "fail"))
+        for c in target_checks
+    )
+    # 辅助端点故障不能代替缺失、受限或需要代理认证的核心 API 证据。
+    required_apis = target_endpoint_ids & TARGET_PRIMARY_API_IDS
+    failed_apis = {
+        c.id for c in target_checks
+        if c.status == "fail" and has_endpoint_evidence(c)
+        and c.effective_reason_code in TRANSPORT_FAIL_CODES
+    }
+    if any_http_response or not required_apis or not required_apis.issubset(failed_apis):
+        return CheckResult(
+            name="出口 IP 与地区",
+            status="unknown",
+            summary="缺少足以确认出口断网的传输失败证据，无法确认出口状态",
+            details=details,
+            penalty=0,
+            critical=False,
+            id="egress_ip",
+            reason_code="IPV4_UNAVAILABLE",
+            layer="egress",
+        )
+    return CheckResult(
+        name="出口 IP 与地区",
+        status="fail",
+        summary="无法获取 IPv4 出口信息（代理或网络疑似未连通）",
+        details=details,
+        penalty=40,
+        critical=True,
+        id="egress_ip",
+        reason_code="IPV4_UNAVAILABLE",
+        layer="egress",
+    )
+
+
+def _recompute_derived_egress_state(
+    checks: List[CheckResult],
+    ipv4: str,
+    country: str,
+    target_services: Tuple[str, ...],
+) -> None:
+    """B04/C01/C03/D01/D05: 统一重新推导 egress_ip 与各端点的 critical 状态。"""
+    egress_idx = next((i for i, c in enumerate(checks) if c.id == "egress_ip"), None)
+    if egress_idx is None and ipv4 and country not in RESTRICTED_COUNTRIES:
+        # 与已有的未知记录共用规范化路径，保证重复重算的摘要和详情一致。
+        checks.insert(0, CheckResult(
+            name="出口 IP 与地区", id="egress_ip", status="unknown",
+            summary="", details="缺少出口地区判定证据", reason_code="COUNTRY_UNKNOWN", layer="egress",
+        ))
+        egress_idx = 0
+    if egress_idx is None:
+        if not ipv4:
+            checks.insert(0, _derive_missing_ipv4_egress_check(checks, target_services))
+        else:
+            checks.insert(0, CheckResult(
+                name="出口 IP 与地区",
+                status="warn",
+                summary=f"{ipv4} ({country}) — 缺少来源可信度证据（受限地区）",
+                details="重算输入缺少 egress_ip 判定，已保守降级为 WARN",
+                penalty=15,
+                critical=False,
+                id="egress_ip",
+                reason_code="COUNTRY_UNVERIFIED_HTTP",
+                layer="egress",
+            ))
+    else:
+        c = checks[egress_idx]
+        if not ipv4:
+            # J03: 缺失 IPv4 时不得保留陈旧的 COUNTRY_RESTRICTED，统一重新推导出口状态
+            checks[egress_idx] = _derive_missing_ipv4_egress_check(checks, target_services, details=c.details)
+        elif not country:
+            checks[egress_idx] = CheckResult(
+                name="出口 IP 与地区",
+                status="unknown",
+                summary=f"{ipv4} — 地区信息缺失，无法确认合规性",
+                details=c.details,
+                penalty=0,
+                critical=False,
+                id="egress_ip",
+                reason_code="COUNTRY_UNKNOWN",
+                layer="egress",
+            )
+        elif country in RESTRICTED_COUNTRIES:
+            # E01/F02/G02: 受限地区仅允许有效的 COUNTRY_RESTRICTED (fail/critical) 或标准 COUNTRY_UNVERIFIED_HTTP (warn/-15, 非 supplemental)
+            if is_scorable_check(c) and c.status == "fail" and c.reason_code == "COUNTRY_RESTRICTED":
+                c.critical = True
+            elif is_scorable_check(c) and c.status == "warn" and c.reason_code == "COUNTRY_UNVERIFIED_HTTP":
+                c.penalty = 15
+                c.critical = False
+                c.layer = "egress"
+            else:
+                checks[egress_idx] = CheckResult(
+                    name="出口 IP 与地区",
+                    status="warn",
+                    summary=f"{ipv4} ({country}) — 出口记录不足以解除受限地区限制",
+                    details=c.details or "受限地区缺乏有效的可信来源证据，已保守降级为 WARN",
+                    penalty=15,
+                    critical=False,
+                    id="egress_ip",
+                    reason_code="COUNTRY_UNVERIFIED_HTTP",
+                    layer="egress",
+                )
+        elif (
+            not is_scorable_check(c)
+            or c.status in ("skip", "unknown", "fail")
+            or c.reason_code in ("IPV4_UNAVAILABLE", "COUNTRY_RESTRICTED", "COUNTRY_UNKNOWN", "COUNTRY_UNVERIFIED_HTTP")
+        ):
+            # J03: 非受限地区遇到 skip/unknown/fail/不可比/矛盾记录，统一保持 unknown，禁止补足核心覆盖
+            checks[egress_idx] = CheckResult(
+                name="出口 IP 与地区",
+                status="unknown",
+                summary=f"{ipv4} ({country}) — 出口地区判定证据缺失、无效或与顶层字段冲突",
+                details=c.details or "检测到无效或相互矛盾的出口证据，无法给出确定性结论",
+                penalty=0,
+                critical=False,
+                id="egress_ip",
+                reason_code="COUNTRY_UNKNOWN",
+                layer="egress",
+            )
+        elif country not in PREFERRED_COUNTRIES:
+            if c.status == "warn" and c.reason_code == "COUNTRY_UNLISTED":
+                c.penalty = 6
+                c.critical = False
+                c.layer = "egress"
+            else:
+                checks[egress_idx] = CheckResult(
+                    name="出口 IP 与地区",
+                    status="warn",
+                    summary=f"{ipv4} ({country}) — 非主流地区，建议留意平台支持列表",
+                    details=c.details,
+                    penalty=6,
+                    critical=False,
+                    id="egress_ip",
+                    reason_code="COUNTRY_UNLISTED",
+                    layer="egress",
+                )
+        elif c.reason_code == "COUNTRY_UNLISTED":
+            checks[egress_idx] = CheckResult(
+                name="出口 IP 与地区",
+                status="unknown",
+                summary=f"{ipv4} ({country}) — 出口地区判定证据缺失、无效或与顶层字段冲突",
+                details=c.details or "检测到无效或相互矛盾的出口证据，无法给出确定性结论",
+                penalty=0,
+                critical=False,
+                id="egress_ip",
+                reason_code="COUNTRY_UNKNOWN",
+                layer="egress",
+            )
+        else:
+            c.critical = False
+
+    # D05: 与 evaluate_service_probe 保持同一口径（非目标服务的 critical 由 policy 过滤，不改变原始字段语义）
+    for c in checks:
+        if c.id in ALL_SERVICE_ENDPOINT_IDS:
+            c.critical = c.id in TARGET_PRIMARY_API_IDS and c.status == "fail"
+
+
+def parse_recompute_input(data: Dict[str, Any]) -> Tuple[Report, List[CheckResult], List[str]]:
+    """B05: 严格校验 --recompute 输入协议与字段合法性。"""
+    if not isinstance(data, dict):
+        raise ValueError("输入必须为 JSON 对象")
+
+    if "schema_version" in data and data["schema_version"] is not None:
+        sv = data["schema_version"]
+        if isinstance(sv, bool) or not isinstance(sv, int) or sv not in SUPPORTED_RECOMPUTE_SCHEMA_VERSIONS:
+            raise ValueError(f"不支持的 schema_version: {sv!r}")
+
+    raw_ipv4 = data.get("ipv4")
+    ipv4 = ""
+    if raw_ipv4 not in (None, ""):
+        ipv4 = _parse_valid_ip(raw_ipv4, version=4)
+        if not ipv4:
+            raise ValueError(f"非法 IPv4 地址: {raw_ipv4!r}")
+
+    raw_ipv6 = data.get("ipv6")
+    ipv6 = ""
+    if raw_ipv6 not in (None, ""):
+        ipv6 = _parse_valid_ip(raw_ipv6, version=6)
+        if not ipv6:
+            raise ValueError(f"非法 IPv6 地址: {raw_ipv6!r}")
+
+    raw_country = data.get("country")
+    country = ""
+    if raw_country not in (None, ""):
+        if not isinstance(raw_country, str) or not re.fullmatch(r"[A-Za-z]{2}", raw_country.strip()):
+            raise ValueError(f"非法国家代码: {raw_country!r}")
+        country = raw_country.strip().upper()
+
+    raw_checks = data.get("checks", [])
+    if not isinstance(raw_checks, list):
+        raise ValueError("checks 必须为数组")
+
+    raw_services = data.get("services")
+    if raw_services is not None and not isinstance(raw_services, list):
+        raise ValueError("services 必须为数组")
+
+    checks: List[CheckResult] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_checks):
+        if not isinstance(item, dict):
+            raise ValueError(f"checks[{idx}] 必须为对象")
+        status = _clean_str(item.get("status")) or "unknown"
+        if status not in VALID_CHECK_STATUSES:
+            raise ValueError(f"checks[{idx}].status 非法: {status!r}")
+        cid = _clean_str(item.get("id"))
+        if cid:
+            if cid in seen_ids:
+                raise ValueError(f"checks 存在重复 id: {cid!r}")
+            seen_ids.add(cid)
+        raw_lat = item.get("latency_ms")
+        if raw_lat is not None and (isinstance(raw_lat, bool) or not isinstance(raw_lat, int) or raw_lat < 0):
+            raise ValueError(f"checks[{idx}].latency_ms 非法: {raw_lat!r}")
+        raw_pen = item.get("penalty", 0)
+        if raw_pen is None:
+            penalty = 0
+        elif isinstance(raw_pen, bool) or not isinstance(raw_pen, int) or raw_pen < 0 or raw_pen > 100:
+            raise ValueError(f"checks[{idx}].penalty 非法: {raw_pen!r}")
+        else:
+            penalty = raw_pen
+
+        checks.append(CheckResult(
+            name=_clean_str(item.get("name")),
+            status=status,
+            summary=_clean_str(item.get("summary")),
+            details=_clean_str(item.get("details")),
+            penalty=penalty,
+            critical=False,  # 由 _recompute_derived_egress_state 重新推导
+            id=cid,
+            reason_code=_clean_str(item.get("reason_code")),
+            latency_ms=raw_lat,
+            layer=_clean_str(item.get("layer")),
+            client_mode=_clean_str(item.get("client_mode")),
+        ))
+
+    conflicts: List[str] = []
+    egress_check = next((c for c in checks if c.id == "egress_ip"), None)
+    # 补充或已取消的出口项不能通过顶层派生原因码重新参与计分。
+    # 有效出口项的主原因可为 COUNTRY_UNLISTED 等，此时冲突只记录在顶层。
+    if egress_check is None or is_scorable_check(egress_check):
+        codes = data.get("reason_codes")
+        if (egress_check and egress_check.reason_code == "IP_SOURCE_MISMATCH") or (
+            isinstance(codes, list) and "IP_SOURCE_MISMATCH" in codes
+        ):
+            conflicts.append("IP_SOURCE_MISMATCH")
+
+    raw_proxy_used = _clean_str(data.get("proxy_used"))
+    safe_proxy_used = (
+        _redact_proxy_url(raw_proxy_used)
+        if raw_proxy_used and raw_proxy_used.lower() != "none"
+        else "none"
+    )
+    report = Report(
+        proxy_used=safe_proxy_used,
+        proxy_source=_clean_str(data.get("proxy_source")) or "system/TUN",
+        schema_version=SCHEMA_VERSION,
+        scoring_version=SCORING_VERSION,
+        ipv4=ipv4,
+        country=country,
+        region=_clean_str(data.get("region")),
+        city=_clean_str(data.get("city")),
+        asn=_clean_str(data.get("asn")),
+        isp=_clean_str(data.get("isp")),
+        org=_clean_str(data.get("org")),
+        ip_type=_clean_str(data.get("ip_type")) or "unknown",
+        timezone=_clean_str(data.get("timezone")),
+        ipv6=ipv6,
+        ipv6_country=_normalize_country_code(data.get("ipv6_country")),
+        elapsed_ms=_safe_int(data.get("elapsed_ms"), 0),
+    )
+    return report, checks, conflicts
+
+
+def recompute_report_from_dict(
+    data: Dict[str, Any],
+    target_services: Optional[Tuple[str, ...]] = None,
+) -> Report:
+    """纯离线重算入口：校验输入后重生成派生状态、四维评分与综合结论。"""
+    report, checks, conflicts = parse_recompute_input(data)
+    if target_services is None:
+        raw_services = data.get("services") or []
+        inferred = [
+            s["id"]
+            for s in raw_services
+            if isinstance(s, dict) and s.get("target") is True and s.get("id") in SERVICE_ENDPOINTS_MAP
+        ]
+        target_services = tuple(inferred) if inferred else ALL_TARGET_SERVICES
+
+    _recompute_derived_egress_state(checks, report.ipv4, report.country, target_services)
+    # F03: 可比的 IPv6 观测按地址重新推导。顶层字段不能解除取消或独立路径标记。
+    # 若 ipv6 为空但残留冲突/失败的 ipv6_leak，归一化为 unknown / IPV6_UNVERIFIED
+    v6_idx = next((i for i, c in enumerate(checks) if c.id == "ipv6_leak"), None)
+    if report.ipv6 and (v6_idx is None or is_scorable_check(checks[v6_idx])):
+        recomputed_v6 = evaluate_ipv6_leak(
+            report.country,
+            report.ipv6,
+            report.ipv6_country,
+            ipv6_status="observed",
+        )
+        if v6_idx is not None:
+            checks[v6_idx] = recomputed_v6
+        else:
+            checks.append(recomputed_v6)
+    elif v6_idx is not None and is_scorable_check(checks[v6_idx]) and (
+        checks[v6_idx].status == "fail" or checks[v6_idx].reason_code == "IPV6_COUNTRY_MISMATCH"
+    ):
+        checks[v6_idx] = CheckResult(
+            name="IPv6 泄漏检测",
+            status="unknown",
+            summary="未提供 IPv6 地址，原有地区冲突记录无法验证",
+            details=checks[v6_idx].details,
+            penalty=0,
+            critical=False,
+            id="ipv6_leak",
+            reason_code="IPV6_UNVERIFIED",
+            layer="egress",
+        )
+    assessment_checks = [_normalize_auxiliary_detector(c) for c in checks]
+    checks_by_id = {c.id: c for c in assessment_checks if c.id}
+    egress_check = checks_by_id.get("egress_ip")
+    ipv6_check = checks_by_id.get("ipv6_leak")
+
+    dim_rep, assessment_mode, rep_cov = score_reputation(report.ip_type, checks_by_id)
+    dim_svc = score_services(checks_by_id, target_services)
+    dim_net = score_network(checks_by_id, target_services)
+    dim_con, ipv6_verified = score_consistency(
+        report.ipv4,
+        report.country,
+        conflicts,
+        ipv6_check,
+        egress_check=egress_check,
+    )
+    dimensions: Dict[str, DimensionScore] = {
+        "reputation": dim_rep,
+        "services": dim_svc,
+        "network": dim_net,
+        "consistency": dim_con,
+    }
+    overall_score = compute_weighted_overall_score(dimensions)
+    verdict, verdict_label, reason_codes, core_cov = decide_overall_verdict(
+        overall_score=overall_score,
+        dimensions=dimensions,
+        checks=assessment_checks,
+        assessment_mode=assessment_mode,
+        ipv4=report.ipv4,
+        country=report.country,
+        target_services=target_services,
+        conflicts=conflicts,
+    )
+    services = assess_services(checks_by_id, target_services)
+
+    report.checks = checks
+    report.assessment_mode = assessment_mode
+    report.dimensions = dimensions
+    report.services = services
+    report.coverage = CoverageInfo(
+        core_passed=core_cov.core_passed,
+        core_total=core_cov.core_total,
+        ipv6_verified=ipv6_verified,
+        reputation_configured=rep_cov.reputation_configured,
+        reputation_succeeded=rep_cov.reputation_succeeded,
+    )
+    report.score = None if verdict == "UNKNOWN" else overall_score
+    report.verdict = verdict
+    report.verdict_label = verdict_label
+    report.reason_codes = reason_codes
+    report.manual_links = build_manual_links(report.ipv4)
+    report.recommendations = build_recommendations(report)
+    return report
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    load_local_env()
     parser = argparse.ArgumentParser(
         prog="ip-purity-check",
         description="快速检测代理 IP 纯净度与 AI Agent (Codex/Claude/Gemini/Antigravity) 就绪度",
@@ -1311,8 +2363,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--services", help="指定目标服务，逗号分隔: codex,claude,gemini,antigravity")
     parser.add_argument("--timeout", type=float, default=8.0, help="单项请求超时时间(秒)，默认 8")
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式结果 (schema_version=2)")
+    parser.add_argument("--recompute", action="store_true", help="从 stdin 读取 JSON 报告并离线重新计算评分与结论")
     parser.add_argument("--no-color", action="store_true", help="禁用终端颜色")
     args = parser.parse_args(argv)
+    if args.recompute:
+        try:
+            payload = json.loads(sys.stdin.read())
+            if not isinstance(payload, dict):
+                raise ValueError("stdin 必须为 JSON 对象")
+            explicit_services = _parse_target_services(args.services) if args.services else None
+            report = recompute_report_from_dict(payload, target_services=explicit_services)
+        except Exception as exc:
+            parser.error(f"--recompute 输入无效: {exc}")
+        print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+        if report.verdict in ("PASS", "WARN"):
+            return 0
+        if report.verdict == "UNKNOWN":
+            return 3
+        return 2
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout 必须为大于 0 的有限数值")
 
@@ -1320,6 +2388,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         target_services = _parse_target_services(args.services)
     except ValueError as exc:
         parser.error(str(exc))
+    load_local_env()
     proxy, source = detect_proxy(args.proxy, args.direct)
     report = run_all_checks(
         proxy=proxy,

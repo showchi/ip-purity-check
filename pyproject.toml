@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ip-purity-check"
-version = "0.2.1"
+version = "0.2.2"
 description = "Zero-dependency CLI to check proxy IP purity and AI Agent (Codex/Claude/Antigravity) readiness"
 readme = "README.md"
 requires-python = ">=3.9"

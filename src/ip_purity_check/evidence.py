@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from typing import Any, Dict, List, Optional
 
 HOSTING_KEYWORDS = (
@@ -20,6 +21,14 @@ def clean_str(value: Any) -> str:
     if not isinstance(value, str):
         return ""
     return value.strip()
+
+
+def normalize_country_code(raw: Any) -> str:
+    """C07: 统一校验两位 ISO 国家码；非法值视为缺失，避免实时采集输出无法重算的脏数据。"""
+    text = clean_str(raw)
+    if not text or not re.fullmatch(r"[A-Za-z]{2}", text):
+        return ""
+    return text.upper()
 
 
 def parse_valid_ip(raw: Any, version: Optional[int] = None) -> str:
@@ -69,7 +78,7 @@ def merge_ipv4_observation(
             conflicts.append("IP_SOURCE_MISMATCH")
         return
 
-    obs_country = clean_str(obs.get("country")).upper()
+    obs_country = normalize_country_code(obs.get("country"))
     if obs_country:
         is_https = source_scheme.lower() == "https"
         if not info["country"]:
