@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [
-  { name = "ip-purity-check maintainers" }
+  { name = "showchi" }
 ]
 keywords = ["proxy", "ip", "purity", "ai-agent", "codex", "claude", "antigravity", "cli"]
 classifiers = [

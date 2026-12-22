@@ -17,7 +17,7 @@
 ## 编译与运行
 
 ```bash
-cd /Users/jadeworths/WorkSpace/ip-purity-check/macos
+cd macos
 chmod +x build_app.sh
 ./build_app.sh
 

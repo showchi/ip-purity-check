@@ -22,7 +22,7 @@ python3 -m ip_purity_check
 ### Homebrew 发行（发布到 Tap 后）
 
 ```bash
-brew tap <YOUR_GITHUB_USER>/tap
+brew tap showchi/tap
 brew install ip-purity-check
 ```
 
