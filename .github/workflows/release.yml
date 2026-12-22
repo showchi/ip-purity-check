@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Derive version from tag
+        id: version
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign, and package IPPurityBar DMG
+        working-directory: macos
+        run: |
+          VER="${{ steps.version.outputs.ver }}"
+          APP_BUNDLE="dist/IPPurityBar.app"
+          DMG_PATH="dist/IPPurityBar-${VER}.dmg"
+
+          swift build -c release
+          rm -rf "$APP_BUNDLE" "dist/.dmg-stage" "$DMG_PATH"
+          mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+          cp .build/release/IPPurityBar "$APP_BUNDLE/Contents/MacOS/IPPurityBar"
+          chmod +x "$APP_BUNDLE/Contents/MacOS/IPPurityBar"
+          cp -R ../src/ip_purity_check "$APP_BUNDLE/Contents/Resources/"
+          find "$APP_BUNDLE/Contents/Resources" -name '__pycache__' -type d -exec rm -rf {} +
+          if [ -f Resources/AppIcon.icns ]; then
+            cp Resources/AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+          fi
+
+          cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>IPPurityBar</string>
+            <key>CFBundleDisplayName</key>
+            <string>IP Purity Bar</string>
+            <key>CFBundleIdentifier</key>
+            <string>local.ip-purity-check.bar</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>IPPurityBar</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>LSUIElement</key>
+            <true/>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+
+          codesign --force --sign - --identifier "local.ip-purity-check.bar" "$APP_BUNDLE"
+
+          mkdir -p dist/.dmg-stage
+          cp -R "$APP_BUNDLE" dist/.dmg-stage/
+          ln -s /Applications dist/.dmg-stage/Applications
+          if [ -f Resources/AppIcon.icns ]; then
+            cp Resources/AppIcon.icns dist/.dmg-stage/.VolumeIcon.icns
+            if command -v SetFile >/dev/null 2>&1; then
+              SetFile -c icnC dist/.dmg-stage/.VolumeIcon.icns || true
+              SetFile -a C dist/.dmg-stage || true
+            fi
+          fi
+
+          hdiutil create -volname "IP Purity Bar" -srcfolder dist/.dmg-stage -ov -format UDZO "$DMG_PATH"
+          rm -rf dist/.dmg-stage
+
+          DMG_SHA=$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')
+          echo "dmg_path=macos/${DMG_PATH}" >> "$GITHUB_OUTPUT"
+          echo "dmg_sha=${DMG_SHA}" >> "$GITHUB_OUTPUT"
+        id: build
+
+      - name: Create GitHub Release and upload DMG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          VER="${{ steps.version.outputs.ver }}"
+          DMG="${{ steps.build.outputs.dmg_path }}"
+          SHA="${{ steps.build.outputs.dmg_sha }}"
+
+          NOTES=$(cat <<EOF
+          ## IP Purity Check \`${TAG}\`
+
+          - **\`IPPurityBar-${VER}.dmg\` SHA-256**: \`${SHA}\`
+          - First launch note (Gatekeeper): \`xattr -dr com.apple.quarantine /Applications/IPPurityBar.app\`
+
+          ### Homebrew Upgrade
+          \`\`\`bash
+          brew update
+          brew upgrade showchi/tap/ip-purity-check
+          brew upgrade --cask showchi/tap/ip-purity-bar
+          \`\`\`
+          EOF
+          )
+
+          gh release create "$TAG" "$DMG" \
+            --title "$TAG" \
+            --notes "$NOTES" \
+            --generate-notes
