@@ -34,9 +34,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>local.ip-purity-check.bar</string>
   <key>CFBundleVersion</key>
-  <string>0.2.2</string>
+  <string>0.2.3</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.2</string>
+  <string>0.2.3</string>
   <key>CFBundleExecutable</key>
   <string>IPPurityBar</string>
   <key>CFBundleIconFile</key>
@@ -60,7 +60,7 @@ fi
 echo "3/4 组装 $APP_BUNDLE 完成"
 
 DMG_STAGE="$DIST_DIR/.dmg-stage"
-DMG_PATH="$DIST_DIR/$APP_NAME-0.2.2.dmg"
+DMG_PATH="$DIST_DIR/$APP_NAME-0.2.3.dmg"
 
 echo "4/4 打包 $DMG_PATH..."
 rm -rf "$DMG_STAGE" "$DMG_PATH"

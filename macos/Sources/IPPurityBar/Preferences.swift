@@ -52,6 +52,22 @@ enum AppTheme: String, CaseIterable, Identifiable {
     }
 }
 
+enum AppVersion {
+    static var current: String {
+        displayString(infoDictionary: Bundle.main.infoDictionary)
+    }
+
+    static func displayString(infoDictionary: [String: Any]?) -> String {
+        if let raw = infoDictionary?["CFBundleShortVersionString"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed.hasPrefix("v") ? trimmed : "v\(trimmed)"
+            }
+        }
+        return "dev"
+    }
+}
+
 struct L10n {
     let en: Bool
 
@@ -87,6 +103,32 @@ struct L10n {
     var supplementalTitle: String { en ? "Additional checks · Not scored" : "补充检测 · 不参与评分" }
     func supplementalCount(_ count: Int) -> String { en ? "+\(count) extra" : "+\(count) 补充" }
     var allPassBadge: String { en ? "All pass" : "全通过" }
+
+    var groupReputationTitle: String { en ? "IP Reputation" : "IP 信誉" }
+    var groupServicesNetworkTitle: String { en ? "Services & Network" : "服务可达性与网络" }
+    var groupServicesTitle: String { en ? "Service Reachability" : "服务可达性" }
+    var groupNetworkTitle: String { en ? "Network Quality" : "网络质量" }
+    var groupConsistencyTitle: String { en ? "Egress & Consistency" : "出口与一致性" }
+    func groupUnscoredShort(_ count: Int) -> String {
+        en ? "Unscored & skipped (\(count))" : "未计分与跳过项 (\(count) 项)"
+    }
+    var networkLatencyBasis: String { en ? "Core API latency & transport" : "基于核心 API 延迟与连接状态" }
+    func networkAvgLatency(_ ms: Int) -> String { en ? "Avg \(ms)ms" : "均延 \(ms)ms" }
+    var showAllDetails: String { en ? "Show all" : "显示全部" }
+    func filteringDimension(_ name: String) -> String { en ? "Viewing: \(name)" : "当前查看：\(name)" }
+    func dimensionCardHelp(_ name: String) -> String {
+        en ? "Click to view \(name) checks" : "点击查看「\(name)」检测项"
+    }
+    var emptyDimensionChecks: String { en ? "No checks in this dimension" : "该维度暂无检测项" }
+
+    func dimensionFullName(_ dim: DetailDimension) -> String {
+        switch dim {
+        case .reputation: return groupReputationTitle
+        case .services: return groupServicesTitle
+        case .network: return groupNetworkTitle
+        case .consistency: return groupConsistencyTitle
+        }
+    }
 
     var recentHistoryTitle: String { en ? "Recent History (30 days)" : "最近记录（保留 30 天）" }
     var clear: String { en ? "Clear" : "清空" }
