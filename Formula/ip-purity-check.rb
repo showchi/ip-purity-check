@@ -1,8 +1,8 @@
 class IpPurityCheck < Formula
   desc "Zero-dependency CLI to check proxy IP purity and AI Agent readiness"
   homepage "https://github.com/showchi/ip-purity-check"
-  url "https://github.com/showchi/ip-purity-check/archive/refs/tags/v0.2.2.tar.gz"
-  sha256 "b957bfcc09fec6f4cdffbbb304ce93046f27bcee2f915375b86ed4eef376702f"
+  url "https://github.com/showchi/ip-purity-check/archive/refs/tags/v0.2.3.tar.gz"
+  sha256 "b30d78b4ceeecac9437d3c19d3e316b10118afbd5bbc60f6d2334cca216d50fa"
   license "MIT"
 
   depends_on "python@3.12"
