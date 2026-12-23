@@ -5,28 +5,10 @@ private final class AppearanceAnchorView: NSView {
     var targetAppearance: NSAppearance? {
         didSet { applyIfNeeded() }
     }
-    var onResignKey: (() -> Void)?
-    private var resignObserver: NSObjectProtocol?
-
-    deinit {
-        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
-    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         applyIfNeeded()
-        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
-        guard let window else {
-            resignObserver = nil
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.window == nil else { return }
-                self.onResignKey?()
-            }
-            return
-        }
-        resignObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didResignKeyNotification, object: window, queue: .main
-        ) { [weak self] _ in self?.onResignKey?() }
     }
 
     private func applyIfNeeded() {
@@ -39,18 +21,15 @@ private final class AppearanceAnchorView: NSView {
 
 private struct WindowAppearanceBridge: NSViewRepresentable {
     let theme: AppTheme
-    var onResignKey: () -> Void = {}
 
     func makeNSView(context: Context) -> AppearanceAnchorView {
         let view = AppearanceAnchorView(frame: .zero)
         view.targetAppearance = theme.nsAppearance
-        view.onResignKey = onResignKey
         return view
     }
 
     func updateNSView(_ nsView: AppearanceAnchorView, context: Context) {
         nsView.targetAppearance = theme.nsAppearance
-        nsView.onResignKey = onResignKey
     }
 }
 
@@ -60,9 +39,6 @@ struct MenuBarView: View {
     @State private var showUnscored = false
     @State private var showSettings = false
     @State private var showHistory = false
-    @State private var hoveredAgentId: String?
-
-    private static let popoverSpace = "agentPopover"
 
     private var l: L10n { service.l10n }
 
@@ -79,9 +55,6 @@ struct MenuBarView: View {
                     mainScrollContent
                         .padding(.trailing, 2)
                 }
-                .transformAnchorPreference(key: AgentTooltipKey.self, value: .bounds) { value, anchor in
-                    value.viewport = anchor
-                }
                 if let report = service.report, !report.manualLinks.isEmpty {
                     manualLinksRow(report)
                 }
@@ -90,20 +63,9 @@ struct MenuBarView: View {
             Divider()
             footerActions
         }
-        .padding(AgentTooltipLayout.edgeInset)
+        .padding(14)
         .frame(width: 370, height: 460, alignment: .top)
-        .coordinateSpace(name: Self.popoverSpace)
-        .overlayPreferenceValue(AgentTooltipKey.self) { prefs in
-            GeometryReader { proxy in
-                if !showSettings, let tip = prefs.tip, let viewport = prefs.viewport,
-                   let placement = AgentTooltipLayout.placement(
-                       card: proxy[tip.anchor], viewport: proxy[viewport], container: proxy.size) {
-                    agentTooltipBubble(tip, placement)
-                }
-            }
-            .allowsHitTesting(false)
-        }
-        .background(WindowAppearanceBridge(theme: service.appTheme, onResignKey: { hoveredAgentId = nil }))
+        .background(WindowAppearanceBridge(theme: service.appTheme))
         .onChange(of: detailMode) { _ in
             showUnscored = false
         }
@@ -431,7 +393,6 @@ struct MenuBarView: View {
         ]
         return LazyVGrid(columns: columns, spacing: 8) {
             ForEach(report.agentStatuses(l10n: l)) { agent in
-                let isHovered = hoveredAgentId == agent.id
                 let statusColor = color(for: agent.status)
                 HStack(spacing: 6) {
                     Circle()
@@ -449,65 +410,16 @@ struct MenuBarView: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(statusColor.opacity(isHovered ? 0.14 : 0.09))
+                .background(statusColor.opacity(0.09))
                 .overlay(
                     RoundedRectangle(cornerRadius: 7)
-                        .stroke(statusColor.opacity(isHovered ? 0.42 : 0.22), lineWidth: isHovered ? 0.8 : 0.5)
+                        .stroke(statusColor.opacity(0.22), lineWidth: 0.5)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 7))
                 .contentShape(RoundedRectangle(cornerRadius: 7))
-                .onHover { hovering in
-                    hoveredAgentId = AgentHover.next(current: hoveredAgentId, agentId: agent.id, hovering: hovering)
-                }
-                // 内容滚动时光标不动，系统不会补发 hover 事件；卡片位置变化即视为指向结束。
-                .background(
-                    GeometryReader { geo in
-                        Color.clear.onChange(of: geo.frame(in: .named(Self.popoverSpace)).minY) { _ in
-                            hoveredAgentId = AgentHover.next(current: hoveredAgentId, agentId: agent.id, hovering: false)
-                        }
-                    }
-                )
-                .onDisappear {
-                    hoveredAgentId = AgentHover.next(current: hoveredAgentId, agentId: agent.id, hovering: false)
-                }
-                .anchorPreference(key: AgentTooltipKey.self, value: .bounds) { anchor in
-                    guard isHovered, !agent.detail.isEmpty else { return AgentTooltipPrefs() }
-                    return AgentTooltipPrefs(tip: HoveredAgentTooltip(status: agent.status, detail: agent.detail, anchor: anchor))
-                }
+                .help(agent.detail)
             }
         }
-    }
-
-    private func agentTooltipBubble(_ tip: HoveredAgentTooltip, _ placement: AgentTooltipLayout.Placement) -> some View {
-        let alignment = Alignment(horizontal: placement.isRightColumn ? .trailing : .leading,
-                                  vertical: placement.showsAbove ? .bottom : .top)
-        return Color.clear
-            .frame(width: placement.width, height: placement.height, alignment: alignment)
-            .overlay(alignment: alignment) {
-                HStack(alignment: .top, spacing: 6) {
-                    Circle()
-                        .fill(color(for: tip.status))
-                        .frame(width: 6, height: 6)
-                        .padding(.top, 4)
-                    Text(tip.detail)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.leading)
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, AgentTooltipLayout.bubbleVerticalPadding)
-                .frame(maxWidth: placement.width, maxHeight: placement.height, alignment: alignment)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color(nsColor: .windowBackgroundColor))
-                        .shadow(color: .black.opacity(0.22), radius: 6, x: 0, y: 2)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Color.primary.opacity(0.18), lineWidth: 0.5)
-                )
-            }
-            .offset(x: placement.originX, y: placement.originY)
     }
 
     private func detailsToggleRow(_ report: PurityReport) -> some View {
