@@ -114,6 +114,9 @@ struct L10n {
     }
     var networkLatencyBasis: String { en ? "Core API latency & transport" : "基于核心 API 延迟与连接状态" }
     func networkAvgLatency(_ ms: Int) -> String { en ? "Avg \(ms)ms" : "均延 \(ms)ms" }
+    func networkColdAvgLatency(_ ms: Int) -> String { en ? "Cold \(ms)ms" : "冷均 \(ms)ms" }
+    func networkWarmAvgLatency(_ ms: Int) -> String { en ? "Warm \(ms)ms" : "热均 \(ms)ms" }
+    func warmLatencyLabel(_ ms: Int) -> String { en ? "Warm \(ms)ms" : "热连 \(ms)ms" }
     var showAllDetails: String { en ? "Show all" : "显示全部" }
     func filteringDimension(_ name: String) -> String { en ? "Viewing: \(name)" : "当前查看：\(name)" }
     func dimensionCardHelp(_ name: String) -> String {
@@ -172,6 +175,15 @@ struct L10n {
     var dimSvc: String { en ? "Svc" : "服务" }
     var dimNet: String { en ? "Net" : "网络" }
     var dimCon: String { en ? "Con" : "一致" }
+
+    func speedTierLabel(_ tier: SpeedTier) -> String {
+        switch tier {
+        case .fast: return en ? "Fast" : "极速"
+        case .smooth: return en ? "Smooth" : "流畅"
+        case .slow: return en ? "Slow" : "偏慢"
+        case .sluggish: return en ? "Sluggish" : "卡顿"
+        }
+    }
 
     func refreshLabel(_ opt: RefreshInterval) -> String {
         switch opt {

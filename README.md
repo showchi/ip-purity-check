@@ -1,6 +1,6 @@
 # IP Purity Check (`ip-purity-check`)
 
-零第三方依赖（仅使用 Python 3 标准库，优先复用系统 `curl`）的快速体检 CLI，基于 **v2.0 四维评分引擎** 检查当前代理出口是否适合 **Codex / OpenAI、Claude / Anthropic、Gemini / Antigravity** 等 AI Agent 服务，并直接给出 `PASS` / `WARN` / `FAIL` / `UNKNOWN` 结论。
+零第三方依赖（仅使用 Python 3 标准库，优先复用系统 `curl`）的快速体检 CLI，基于 **v2.1 四维评分引擎** 检查当前代理出口是否适合 **Codex / OpenAI、Claude / Anthropic、Gemini / Antigravity** 等 AI Agent 服务，并直接给出 `PASS` / `WARN` / `FAIL` / `UNKNOWN` 结论。
 
 ## 文档导航
 
@@ -59,9 +59,9 @@ export IPQS_API_KEY="你的_key"
 ip-purity-check
 ```
 
-## 结论说明（评分引擎 v2.0 / `schema_version: 2`）
+## 结论说明（评分引擎 v2.1 / `schema_version: 2`）
 
-综合评分由四个维度加权计算（`IP信誉 35%` / `服务可达 35%` / `网络质量 15%` / `出口一致 15%`），**不重分配缺失权重**，并叠加维度最低门槛（`70 / 80 / 60 / 80`）：
+综合评分由四个维度加权计算（`IP信誉 35%` / `服务可达 30%` / `网络质量 25%` / `出口一致 10%`），**不重分配缺失权重**，叠加维度最低门槛（`70 / 80 / 60 / 80`）与网络短板软封顶（`network < 60` 时总分封顶 `min(加权分, max(58, network + 24))`），并同步展示直观速度档位（`极速 / 流畅 / 偏慢 / 卡顿`）：
 
 - **PASS（80–100 分，全部适用维度达标、无关键项失败与重要警告）**：推荐用于所选 AI Agent 服务（仅覆盖网络层与已验证风控信号）。
 - **WARN（55–79 分，或任一维度未达门槛/部分风险情报缺失/存在重要提示）**：可用，但建议留意风控或考虑更干净节点。

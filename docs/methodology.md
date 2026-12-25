@@ -20,7 +20,7 @@
 ## 二、逐项说明：测什么、依据与判断原理
 
 ### 1. 出口 IP 与地区合规性
-- **测试方法**：强制 IPv4（`curl -4`）依次请求主源 `https://ipinfo.io/json`、HTTPS 兜底源 `https://ipwho.is/`、分类补充源 `http://ip-api.com/json` 以及纯 IP 兜底源 `https://api.ipify.org?format=json`，获取真实出口 IP、国家码、城市、ASN、组织名称与时区。
+- **测试方法**：强制 IPv4（`curl -4`）并发请求主源 `https://ipinfo.io/json` 与分类补充源 `http://ip-api.com/json`，主源缺少 IP 或国家时再并发兜底 `https://ipwho.is/` 与 `https://api.ipify.org?format=json`，获取真实出口 IP、国家码、城市、ASN、组织名称与时区。
 - **判断依据**：
   - 主流支持地区（`US`、`JP`、`SG`、`GB`、`DE`、`NL`、`CA`、`AU`、`KR`、`TW`、`FR`）判 `[PASS]`；
   - 常见受限地区（`CN`、`HK`、`MO`、`RU`、`BY`、`IR`、`KP`、`SY`、`CU`、`VE`）：若由 **HTTPS 源** 确认则判 `[FAIL]`（关键项，扣 40 分，`COUNTRY_RESTRICTED`）；若仅由 **明文 HTTP 源**（如 `ip-api.com`）报告则降权为 `[WARN]`（扣 15 分，非关键项，`COUNTRY_UNVERIFIED_HTTP`），不单独判 `FAIL`；
@@ -32,7 +32,7 @@
 
 ### 2. IP 类型判定（住宅/ISP vs 机房 IDC vs Proxy/VPN）
 - **测试方法**：交叉 `ip-api.com` 的 `hosting` / `proxy` / `mobile` 字段与 ASN/ISP 关键词表（AWS、Oracle、Akamai/Linode、G-Core Labs、Cloudflare、DigitalOcean、Vultr 等）。
-- **判断依据（v2.0 轻权重静态属性，适配代理用户定位）**：
+- **判断依据（v2.1 轻权重静态属性，适配代理用户定位）**：
   - `isp/residential` / `mobile`：`[PASS]`（0 扣分）
   - `hosting`（机房/云厂商段）：`[WARN]`（信誉维度内扣 8 分，`HOSTING_NETWORK`）
   - `proxy/vpn`（被公共库标为代理/VPN）：`[WARN]`（信誉维度内扣 12 分，`PROXY_TAGGED`）
@@ -40,8 +40,8 @@
 - **为什么有效**：AI 平台对“大量未知用户共用同一云厂商或 WARP 出口”最为敏感。公共库标为 `proxy/vpn` 的 IP 通常同时出现在商业风控情报里。
 
 ### 3. IPv6 泄漏检测
-- **测试方法**：强制 IPv6（`curl -6`）请求 `https://ipinfo.io/json`（超时 4s）。
-- **判断依据（v2.0）**：
+- **测试方法**：强制 IPv6（`curl -6`）优先请求 `https://v6.ipinfo.io/json`（超时 4s）；遇到非 200 HTTP 响应（如部分机房段触发 `HTTP 406`）时自动回退独立源 `https://api6.ipify.org?format=json`。
+- **判断依据（v2.1）**：
   - 无 IPv6 出口 → `[PASS]`（无泄漏风险）；
   - 有 IPv6 且与 IPv4 国家一致 → `[PASS]`；
   - 有 IPv6 但国家信息缺失 → `[UNKNOWN]`（`IPV6_UNVERIFIED`，不误判为一致）；
@@ -86,18 +86,26 @@
 
 ---
 
-## 三、v2.0 四维综合评分与结论阈值
+## 三、v2.1 四维综合评分与结论阈值
 
-评分引擎输出 `schema_version: 2` / `scoring_version: "2.0"`，将检测划分为四个独立维度，**任一维度不可计算时不重分配权重**（总分输出 `null`）：
+评分引擎输出 `schema_version: 2` / `scoring_version: "2.1"`，将检测划分为四个独立维度，**任一维度不可计算时不重分配权重**（总分输出 `null`）：
 
-| 维度 | 初始权重 | PASS 最低门槛 | 说明 |
+| 维度 | 权重 | PASS 最低门槛 | 说明 |
 | :--- | :---: | :---: | :--- |
 | `reputation`（IP 信誉） | 35% | 70 | 静态网络属性 + 去重组合的风险库情报（`top + 0.25 * second`，上限 45） |
-| `services`（服务可达） | 35% | 80 | 仅统计 `--services` 目标服务，共享端点（如 `google_oauth`）不重复计分 |
-| `network`（网络质量） | 15% | 60 | 仅基于有效 API 延迟与超时，不虚构丢包率/稳定性 |
-| `consistency`（出口一致） | 15% | 80 | 多源 IP/国家冲突与 IPv4/IPv6 一致性 |
+| `services`（服务可达） | 30% | 80 | 仅统计 `--services` 目标服务，共享端点（如 `google_oauth`）不重复计分 |
+| `network`（网络质量） | 25% | 60 | 基于核心 API 传输失败比例、冷连均延平滑 Apdex、尾延迟毛刺与同连接热复用均延 |
+| `consistency`（出口一致） | 10% | 80 | 多源 IP/国家冲突与 IPv4/IPv6 一致性 |
 
-四维分数按整数百分比加权后统一除以 100，按最接近的整数取整，恰好半分时取偶数。
+### 测量精准度与网络质量刻度（v2.1）
+- **两波并发隔离**：先以最多 4 路干净并发探测核心 API（启用同进程 `curl -K -` `next` 连接复用热测速，并通过 `curl -w` 拆解 `TCP / TLS / TTFB / 热连`），再并发探测 IPv4/IPv6 与其余 Web 端点，避免并发冷握手风暴自我抬高延迟。
+- **`network` 维度评分**：
+  - 传输失败按观测比例扣分（`100 × 失败数 / 观测数`，全部超时归 `0`）；
+  - 冷连均延连续分段线性扣分（`≤500ms` 满分，`500→900ms` 扣 `0→18`，`900→1500ms` 扣 `18→42`，`1500→2500ms` 扣 `42→65`，`2500→4000ms` 扣 `65→75`，`>4000ms` 封顶扣 `75`）；
+  - 尾延迟毛刺惩罚（最慢核心 API `>1500ms` 扣 `6`、`>2200ms` 扣 `12`，捕捉 TCP SYN 丢包重传）；
+  - 真实复用连接（`reused == true`）的热连均延底噪扣分（`≤250ms` 扣 `0`，`250→500ms` 扣 `0→10`，`500→1000ms` 扣 `10→22`，`1000→1500ms` 扣 `22→25`，`>1500ms` 封顶扣 `25`）。
+- **速度档位分层**：按 `network` 维度分同步展示直观速度档位——`极速`（≥90）、`流畅`（80–89）、`偏慢`（60–79）、`卡顿`（<60）。
+- **网络短板软封顶（木桶约束）**：四维分数按整数百分比加权后统一除以 100 取整；当 `network < 60`（卡顿）时，综合分施加软封顶 `min(加权分, max(58, network + 24))`，防止其余长板把明显卡顿节点拉回 85+，同时保留 58 分下限避免单纯偏慢误杀为 `< 55 FAIL`。
 
 评估模式（`assessment_mode`）：`basic`（未配置可选风险库，本身不触发 `WARN`）、`enriched`（已配置且全部成功）、`partial`（已配置但部分查询失败/数据异常，限制推荐结论为 `WARN`）。
 

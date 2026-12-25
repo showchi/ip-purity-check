@@ -59,6 +59,7 @@ from .models import (
 from .policy import assess_services, decide_overall_verdict
 from .scoring import (
     compute_weighted_overall_score,
+    network_speed_tier,
     score_consistency,
     score_network,
     score_reputation,
@@ -216,6 +217,16 @@ def classify_transport_error(
     return "PROBE_ERROR"
 
 
+def _parse_curl_seconds_ms(raw: str) -> Optional[int]:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    return int(round(val * 1000))
+
+
 def _http_via_curl(
     url: str,
     proxy: str,
@@ -224,20 +235,31 @@ def _http_via_curl(
     ip_version: Optional[int] = None,
     include_headers: bool = False,
     headers: Optional[Dict[str, str]] = None,
+    warm_probe: bool = False,
 ) -> HttpResponse:
     curl_bin = shutil.which("curl")
     if not curl_bin:
         return HttpResponse(ok=False, error="curl not found")
 
+    cold_timeout = max(0.1, float(timeout))
+    warm_timeout = min(cold_timeout, 4.0)
+    is_https = url.lower().startswith("https://")
+    cold_meta_fmt = (
+        "\n__CURL_META__:%{http_code}:%{time_total}:%{time_connect}:"
+        "%{time_appconnect}:%{time_starttransfer}:%{num_connects}:%{exitcode}"
+    )
+
     cmd: List[str] = [
         curl_bin,
         "-sS",
         "-L",
-        "--max-time", f"{max(0.1, float(timeout)):.2f}",
+        "--max-time", f"{cold_timeout:.2f}",
         "-A", USER_AGENT,
-        "-w", "\n__CURL_META__:%{http_code}:%{time_total}",
+        "-w", cold_meta_fmt,
     ]
-    if url.lower().startswith("https://"):
+    if warm_probe:
+        cmd.append("--fail-early")
+    if is_https:
         cmd.extend(["--proto-redir", "=https"])
     if include_headers:
         cmd.append("-i")
@@ -249,16 +271,48 @@ def _http_via_curl(
         cmd.extend(["--noproxy", "*"])
 
     # 统一使用 -K - 从 stdin 传递 URL、代理与请求头，避免任何密钥或账密出现在 ps / /proc 中
-    config_lines = [
+    header_lines = [
         f'header = "{_escape_curl_config_value(k)}: {_escape_curl_config_value(v)}"'
         for k, v in (headers or {}).items()
     ]
+    config_lines = list(header_lines)
     if not direct and proxy:
         config_lines.append(f'proxy = "{_escape_curl_config_value(proxy)}"')
     config_lines.append(f'url = "{_escape_curl_config_value(url)}"')
+
+    if warm_probe:
+        # 同一 curl 进程内用 next 发起第二次请求，自动复用 TCP/TLS 连接以测量热连接纯 RTT/TTFB。
+        # 输出重定向到 os.devnull，仅通过 write-out 采集计时与连接复用状态，避免污染首包响应体。
+        config_lines.extend([
+            "next",
+            "silent",
+            "show-error",
+            "location",
+            f'max-time = "{warm_timeout:.2f}"',
+            f'user-agent = "{_escape_curl_config_value(USER_AGENT)}"',
+        ])
+        if is_https:
+            config_lines.append('proto-redir = "=https"')
+        if ip_version == 4:
+            config_lines.append("ipv4")
+        elif ip_version == 6:
+            config_lines.append("ipv6")
+        if direct:
+            config_lines.append('noproxy = "*"')
+        elif proxy:
+            config_lines.append(f'proxy = "{_escape_curl_config_value(proxy)}"')
+        config_lines.extend(header_lines)
+        config_lines.append(f'output = "{_escape_curl_config_value(os.devnull)}"')
+        config_lines.append(
+            'write-out = "\\n__CURL_WARM_META__:%{http_code}:%{time_total}:'
+            '%{time_starttransfer}:%{num_connects}:%{exitcode}"'
+        )
+        config_lines.append(f'url = "{_escape_curl_config_value(url)}"')
+
     stdin_config = "\n".join(config_lines) + "\n"
     cmd.extend(["-K", "-"])
 
+    proc_timeout = cold_timeout + (warm_timeout if warm_probe else 0.0) + 2.0
     start = time.monotonic()
     try:
         proc = subprocess.run(
@@ -266,7 +320,7 @@ def _http_via_curl(
             input=stdin_config,
             capture_output=True,
             text=True,
-            timeout=timeout + 2,
+            timeout=proc_timeout,
             encoding="utf-8",
             errors="replace",
         )
@@ -276,10 +330,36 @@ def _http_via_curl(
         err = str(exc)
         return HttpResponse(ok=False, latency_ms=int((time.monotonic() - start) * 1000), error=err, error_type=classify_transport_error(err), client_mode="curl")
 
-    elapsed_ms = int((time.monotonic() - start) * 1000)
+    elapsed_ms = int(round((time.monotonic() - start) * 1000))
     output = proc.stdout or ""
+    warm_latency_ms: Optional[int] = None
+    warm_ttfb_ms: Optional[int] = None
+    connection_reused: Optional[bool] = None
+    has_warm_meta = False
+    warm_marker = "\n__CURL_WARM_META__:"
+    if warm_probe and warm_marker in output:
+        head_out, warm_meta = output.rsplit(warm_marker, 1)
+        wparts = warm_meta.strip().split(":")
+        # 格式: http_code:time_total:time_starttransfer:num_connects:exitcode
+        if len(wparts) >= 4 and wparts[0].isdigit():
+            has_warm_meta = True
+            output = head_out
+            w_status = int(wparts[0])
+            w_exit = int(wparts[4]) if len(wparts) >= 5 and wparts[4].isdigit() else proc.returncode
+            if w_exit == 0 and w_status > 0:
+                warm_latency_ms = _parse_curl_seconds_ms(wparts[1])
+                warm_ttfb_ms = _parse_curl_seconds_ms(wparts[2])
+                if warm_ttfb_ms is not None and warm_latency_ms is not None:
+                    warm_ttfb_ms = min(warm_ttfb_ms, warm_latency_ms)
+                if wparts[3].isdigit():
+                    connection_reused = (int(wparts[3]) == 0)
+
     marker = "\n__CURL_META__:"
     status = 0
+    connect_ms: Optional[int] = None
+    tls_ms: Optional[int] = None
+    ttfb_ms: Optional[int] = None
+    cold_exitcode: Optional[int] = None
     if marker in output:
         payload, meta = output.rsplit(marker, 1)
         parts = meta.strip().split(":")
@@ -287,13 +367,31 @@ def _http_via_curl(
             status = int(parts[0])
         if len(parts) >= 2:
             try:
-                elapsed_ms = int(float(parts[1]) * 1000)
+                elapsed_ms = max(0, int(round(float(parts[1]) * 1000)))
             except ValueError:
                 pass
+        if len(parts) >= 5:
+            try:
+                t_conn = float(parts[2])
+                t_app = float(parts[3])
+                t_ttfb = float(parts[4])
+                if t_conn > 0:
+                    connect_ms = int(round(t_conn * 1000))
+                if t_app > 0 and t_app >= t_conn:
+                    tls_ms = max(0, int(round((t_app - t_conn) * 1000)))
+                if t_ttfb > 0:
+                    ttfb_ms = min(int(round(t_ttfb * 1000)), elapsed_ms)
+            except ValueError:
+                pass
+        if len(parts) >= 7 and parts[6].isdigit():
+            cold_exitcode = int(parts[6])
+        elif has_warm_meta and status > 0:
+            # --fail-early 生效且已执行到第二次请求，说明旧版 curl 下第一次冷请求已成功完成
+            cold_exitcode = 0
     else:
         payload = output
 
-    # I02: 先解析可获得的最终响应头与正文，再结合 returncode 判断，避免中途异常丢失已取得的证据
+    # I02: 先解析可获得的最终响应头与正文，再结合冷请求 exitcode 判断，避免中途异常或热请求超时丢失已取得的冷探测证据
     resp_headers: Dict[str, str] = {}
     body = payload
     if include_headers and payload:
@@ -307,8 +405,9 @@ def _http_via_curl(
                 h_raw, body = last_block.split("\n\n", 1)
                 resp_headers = _parse_headers(h_raw)
 
-    if proc.returncode != 0:
-        err = (proc.stderr or "").strip() or f"curl exit {proc.returncode}"
+    effective_rc = cold_exitcode if cold_exitcode is not None else proc.returncode
+    if effective_rc != 0:
+        err = (proc.stderr or "").strip() or f"curl exit {effective_rc}"
         return HttpResponse(
             ok=False,
             status=status,
@@ -316,11 +415,27 @@ def _http_via_curl(
             body=body,
             latency_ms=elapsed_ms,
             error=err,
-            error_type=classify_transport_error(err, status=status, curl_rc=proc.returncode),
+            error_type=classify_transport_error(err, status=status, curl_rc=effective_rc),
             client_mode="curl",
+            connect_ms=connect_ms,
+            tls_ms=tls_ms,
+            ttfb_ms=ttfb_ms,
         )
 
-    return HttpResponse(ok=True, status=status, headers=resp_headers, body=body, latency_ms=elapsed_ms, client_mode="curl")
+    return HttpResponse(
+        ok=True,
+        status=status,
+        headers=resp_headers,
+        body=body,
+        latency_ms=elapsed_ms,
+        client_mode="curl",
+        connect_ms=connect_ms,
+        tls_ms=tls_ms,
+        ttfb_ms=ttfb_ms,
+        warm_latency_ms=warm_latency_ms,
+        warm_ttfb_ms=warm_ttfb_ms,
+        connection_reused=connection_reused,
+    )
 
 
 class _HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -488,6 +603,7 @@ def http_get(
     include_headers: bool = False,
     prefer_browser_tls: bool = False,
     headers: Optional[Dict[str, str]] = None,
+    warm_probe: bool = False,
 ) -> HttpResponse:
     if prefer_browser_tls and ip_version != 6 and has_browser_tls_client():
         return _http_via_curl_cffi(
@@ -498,6 +614,7 @@ def http_get(
         return _http_via_curl(
             url, proxy, direct, timeout,
             ip_version=ip_version, include_headers=include_headers, headers=headers,
+            warm_probe=warm_probe,
         )
     if ip_version == 6:
         return HttpResponse(ok=False, error="无 curl，跳过 IPv6 专项探测", error_type="CLIENT_UNAVAILABLE")
@@ -820,7 +937,66 @@ def _normalize_auxiliary_detector(check: CheckResult) -> CheckResult:
     return check
 
 
+def _build_probe_timing(resp: HttpResponse) -> Optional[Dict[str, Any]]:
+    """从 HttpResponse 构造结构化分阶段计时；无分阶段观测时返回 None。"""
+    if (
+        resp.connect_ms is None
+        and resp.tls_ms is None
+        and resp.ttfb_ms is None
+        and resp.warm_latency_ms is None
+        and resp.warm_ttfb_ms is None
+    ):
+        return None
+    timing: Dict[str, Any] = {}
+    if resp.connect_ms is not None and resp.connect_ms >= 0:
+        timing["connect_ms"] = resp.connect_ms
+    if resp.tls_ms is not None and resp.tls_ms >= 0:
+        timing["tls_ms"] = resp.tls_ms
+    if resp.ttfb_ms is not None and resp.ttfb_ms >= 0:
+        timing["ttfb_ms"] = resp.ttfb_ms
+    if resp.latency_ms >= 0:
+        timing["total_ms"] = resp.latency_ms
+    if resp.warm_ttfb_ms is not None and resp.warm_ttfb_ms >= 0:
+        timing["warm_ttfb_ms"] = resp.warm_ttfb_ms
+    if resp.warm_latency_ms is not None and resp.warm_latency_ms >= 0:
+        timing["warm_ms"] = resp.warm_latency_ms
+    if resp.connection_reused is not None:
+        timing["reused"] = resp.connection_reused
+    return timing or None
+
+
+def _format_timing_line(timing: Optional[Dict[str, Any]]) -> str:
+    if not timing:
+        return ""
+    parts: List[str] = []
+    if timing.get("connect_ms") is not None:
+        parts.append(f"TCP {timing['connect_ms']}ms")
+    if timing.get("tls_ms") is not None:
+        parts.append(f"TLS {timing['tls_ms']}ms")
+    if timing.get("ttfb_ms") is not None:
+        parts.append(f"TTFB {timing['ttfb_ms']}ms")
+    if timing.get("reused") is True:
+        warm_val = timing.get("warm_ttfb_ms")
+        if warm_val is None:
+            warm_val = timing.get("warm_ms")
+        if warm_val is not None:
+            parts.append(f"热连 {warm_val}ms")
+    return " · ".join(parts)
+
+
 def evaluate_service_probe(
+    probe: Dict[str, str],
+    resp: HttpResponse,
+    client_mode: str = "curl",
+) -> CheckResult:
+    result = _evaluate_service_probe_core(probe, resp, client_mode=client_mode)
+    timing = _build_probe_timing(resp)
+    if timing is not None:
+        result.timing = timing
+    return result
+
+
+def _evaluate_service_probe_core(
     probe: Dict[str, str],
     resp: HttpResponse,
     client_mode: str = "curl",
@@ -1245,7 +1421,21 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
     errors: List[str] = info["errors"]
     conflicts: List[str] = info["conflicts"]
 
-    resp = http_get("https://ipinfo.io/json", proxy, direct, timeout=timeout, ip_version=4)
+    ip_api_url = (
+        "http://ip-api.com/json/"
+        "?fields=status,countryCode,regionName,city,isp,org,as,proxy,hosting,mobile,timezone,query"
+    )
+    # 并发查询主 HTTPS 源 (ipinfo.io) 与属性补充源 (ip-api.com)，避免串行放大延迟
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_ipinfo = pool.submit(
+            http_get, "https://ipinfo.io/json", proxy, direct, timeout=timeout, ip_version=4,
+        )
+        f_ipapi = pool.submit(
+            http_get, ip_api_url, proxy, direct, timeout=timeout, ip_version=4,
+        )
+        resp = f_ipinfo.result()
+        r2 = f_ipapi.result()
+
     if resp.ok and resp.status == 200:
         data = _safe_json(resp.body)
         org = _clean_str(data.get("org"))
@@ -1262,8 +1452,31 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
     else:
         errors.append(_format_source_error("ipinfo.io", resp))
 
-    if not info["ip"] or not info["country"]:
-        rw = http_get("https://ipwho.is/", proxy, direct, timeout=timeout, ip_version=4)
+    # 仅当主 HTTPS 源缺少 IP 或国家时并发触发备用 HTTPS 源；若前两源均底层失败则缩短兜底超时
+    need_ipwho = not info["ip"] or not info["country"]
+    both_transport_failed = (not resp.ok and resp.status == 0) and (not r2.ok and r2.status == 0)
+    fallback_timeout = min(timeout, 4.0) if both_transport_failed else timeout
+    rw: Optional[HttpResponse] = None
+    r3: Optional[HttpResponse] = None
+    if need_ipwho:
+        need_ipify_eager = not info["ip"] and (not r2.ok or r2.status != 200)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_ipwho = pool.submit(
+                http_get, "https://ipwho.is/", proxy, direct, timeout=fallback_timeout, ip_version=4,
+            )
+            f_ipify = (
+                pool.submit(
+                    http_get, "https://api.ipify.org?format=json", proxy, direct,
+                    timeout=fallback_timeout, ip_version=4,
+                )
+                if need_ipify_eager
+                else None
+            )
+            rw = f_ipwho.result()
+            if f_ipify is not None:
+                r3 = f_ipify.result()
+
+    if rw is not None:
         if rw.ok and rw.status == 200:
             dw = _safe_json(rw.body)
             if dw.get("success", True) is True and dw.get("ip") is not None:
@@ -1291,16 +1504,6 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
         else:
             errors.append(_format_source_error("ipwho.is", rw))
 
-    ip_api_target = (
-        f"http://ip-api.com/json/{urllib.parse.quote(info['ip'])}"
-        if info["ip"]
-        else "http://ip-api.com/json/"
-    )
-    ip_api_url = (
-        f"{ip_api_target}"
-        "?fields=status,countryCode,regionName,city,isp,org,as,proxy,hosting,mobile,timezone,query"
-    )
-    r2 = http_get(ip_api_url, proxy, direct, timeout=timeout, ip_version=4)
     if r2.ok and r2.status == 200:
         d2 = _safe_json(r2.body)
         if d2.get("status") == "success":
@@ -1325,7 +1528,11 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
         errors.append(_format_source_error("ip-api.com", r2))
 
     if not info["ip"]:
-        r3 = http_get("https://api.ipify.org?format=json", proxy, direct, timeout=timeout, ip_version=4)
+        if r3 is None:
+            r3 = http_get(
+                "https://api.ipify.org?format=json", proxy, direct,
+                timeout=fallback_timeout, ip_version=4,
+            )
         if r3.ok and r3.status == 200:
             d3 = _safe_json(r3.body)
             _merge_ipv4_observation(info, "api.ipify.org", {"ip": d3.get("ip")}, errors, conflicts)
@@ -1337,18 +1544,24 @@ def fetch_ipv4_info(proxy: str, direct: bool, timeout: float) -> Dict[str, Any]:
 
 def fetch_ipv6_observation(proxy: str, direct: bool, timeout: float) -> Dict[str, str]:
     """结构化探测 IPv6 出口，区分 observed / no_ipv6_confirmed / unverified。"""
-    resp = http_get("https://ipinfo.io/json", proxy, direct, timeout=min(timeout, 4.0), ip_version=6)
-    if not resp.ok:
-        return {"status": "unverified", "ip": "", "country": "", "error": resp.error or resp.error_type or "timeout"}
-    if resp.status != 200:
-        return {"status": "unverified", "ip": "", "country": "", "error": f"HTTP {resp.status}"}
-    data = _safe_json(resp.body)
-    raw_ip = data.get("ip")
-    ip = _parse_valid_ip(raw_ip, version=6)
-    if not ip:
-        return {"status": "unverified", "ip": "", "country": "", "error": "invalid or non-IPv6 response"}
-    country = _normalize_country_code(data.get("country"))
-    return {"status": "observed", "ip": ip, "country": country, "error": ""}
+    v6_timeout = min(timeout, 4.0)
+    last_error = "timeout"
+    # 优先用 v6.ipinfo.io（同时含 country），遇 406/429/5xx 等 HTTP 拒绝时回退独立源 api6.ipify.org
+    for url in ("https://v6.ipinfo.io/json", "https://api6.ipify.org?format=json"):
+        resp = http_get(url, proxy, direct, timeout=v6_timeout, ip_version=6)
+        if not resp.ok:
+            return {"status": "unverified", "ip": "", "country": "", "error": resp.error or resp.error_type or "timeout"}
+        if resp.status != 200:
+            last_error = f"HTTP {resp.status}"
+            continue
+        data = _safe_json(resp.body)
+        raw_ip = data.get("ip")
+        ip = _parse_valid_ip(raw_ip, version=6)
+        if not ip:
+            return {"status": "unverified", "ip": "", "country": "", "error": "invalid or non-IPv6 response"}
+        country = _normalize_country_code(data.get("country"))
+        return {"status": "observed", "ip": ip, "country": country, "error": ""}
+    return {"status": "unverified", "ip": "", "country": "", "error": last_error}
 
 
 def fetch_ipv6_info(proxy: str, direct: bool, timeout: float) -> Tuple[str, str]:
@@ -1589,10 +1802,35 @@ def run_all_checks(
     use_browser_tls = has_browser_tls_client()
     web_client_mode = "browser-tls" if use_browser_tls else "curl"
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+    # 两波并发隔离：先以最多 4 路干净并发探测核心 API（启用单连接热复用测速），
+    # 避免被免费 IP 查询源和重型 Web 主页的并发冷握手抢占代理连接池而人为抬高延迟。
+    primary_probes = [p for p in SERVICE_PROBES if p["id"] in TARGET_PRIMARY_API_IDS]
+    secondary_probes = [p for p in SERVICE_PROBES if p["id"] not in TARGET_PRIMARY_API_IDS]
+    probe_resps: Dict[str, HttpResponse] = {}
+
+    if primary_probes:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(primary_probes)) as pool:
+            f_primary = {
+                p["id"]: pool.submit(
+                    http_get,
+                    p["url"],
+                    proxy,
+                    direct,
+                    timeout,
+                    ip_version=4,
+                    include_headers=True,
+                    prefer_browser_tls=False,
+                    warm_probe=True,
+                )
+                for p in primary_probes
+            }
+            for pid, fut in f_primary.items():
+                probe_resps[pid] = fut.result()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(4, len(secondary_probes) + 2)) as pool:
         f_v4 = pool.submit(fetch_ipv4_info, proxy, direct, timeout)
         f_v6 = pool.submit(_resolve_ipv6_observation, proxy, direct, timeout)
-        f_probes = {
+        f_secondary = {
             p["id"]: pool.submit(
                 http_get,
                 p["url"],
@@ -1603,13 +1841,14 @@ def run_all_checks(
                 True,
                 (p["kind"] == "web" and use_browser_tls),
             )
-            for p in SERVICE_PROBES
+            for p in secondary_probes
         }
 
         v4 = f_v4.result()
         v6_obs = f_v6.result()
         ipv6, ipv6_country = v6_obs["ip"], v6_obs["country"]
-        probe_resps = {pid: fut.result() for pid, fut in f_probes.items()}
+        for pid, fut in f_secondary.items():
+            probe_resps[pid] = fut.result()
 
     report.ipv4 = v4["ip"]
     report.country = v4["country"]
@@ -1835,11 +2074,17 @@ def format_report(report: Report, use_color: bool = True) -> str:
     if report.dimensions:
         dim_names = {"reputation": "IP信誉", "services": "服务可达", "network": "网络质量", "consistency": "出口一致"}
         dim_parts = []
+        speed_labels = {"fast": "极速", "smooth": "流畅", "slow": "偏慢", "sluggish": "卡顿"}
         for k in ("reputation", "services", "network", "consistency"):
             d = report.dimensions.get(k)
             if d:
                 sc = f"{d.score}" if d.score is not None else "—"
-                dim_parts.append(f"{dim_names[k]} {sc} ({d.status})")
+                if k == "network":
+                    tier = network_speed_tier(d.score)
+                    extra = f" · {speed_labels[tier]}" if tier in speed_labels else ""
+                    dim_parts.append(f"{dim_names[k]} {sc} ({d.status}{extra})")
+                else:
+                    dim_parts.append(f"{dim_names[k]} {sc} ({d.status})")
         lines.append("四维评分: " + "  |  ".join(dim_parts))
         cov = report.coverage
         lines.append(
@@ -1859,6 +2104,9 @@ def format_report(report: Report, use_color: bool = True) -> str:
     for c in report.checks:
         pen_str = f" (-{c.penalty})" if c.penalty else ""
         lines.append(f"{badge_map.get(c.status, badge_map['unknown'])} {c.name}: {c.summary}{pen_str}")
+        timing_line = _format_timing_line(c.timing)
+        if timing_line:
+            lines.append(f"       耗时拆解: {timing_line}")
         if c.details:
             lines.append(f"       {c.details}")
 
@@ -2203,6 +2451,25 @@ def parse_recompute_input(data: Dict[str, Any]) -> Tuple[Report, List[CheckResul
         else:
             penalty = raw_pen
 
+        raw_timing = item.get("timing")
+        cleaned_timing: Optional[Dict[str, Any]] = None
+        if raw_timing is not None:
+            if not isinstance(raw_timing, dict):
+                raise ValueError(f"checks[{idx}].timing 必须为对象")
+            cleaned_timing = {}
+            for tkey in ("connect_ms", "tls_ms", "ttfb_ms", "total_ms", "warm_ttfb_ms", "warm_ms"):
+                tval = raw_timing.get(tkey)
+                if tval is not None:
+                    if isinstance(tval, bool) or not isinstance(tval, int) or tval < 0:
+                        raise ValueError(f"checks[{idx}].timing.{tkey} 非法: {tval!r}")
+                    cleaned_timing[tkey] = tval
+            if "reused" in raw_timing and raw_timing["reused"] is not None:
+                if not isinstance(raw_timing["reused"], bool):
+                    raise ValueError(f"checks[{idx}].timing.reused 非法: {raw_timing['reused']!r}")
+                cleaned_timing["reused"] = raw_timing["reused"]
+            if not cleaned_timing:
+                cleaned_timing = None
+
         checks.append(CheckResult(
             name=_clean_str(item.get("name")),
             status=status,
@@ -2215,6 +2482,7 @@ def parse_recompute_input(data: Dict[str, Any]) -> Tuple[Report, List[CheckResul
             latency_ms=raw_lat,
             layer=_clean_str(item.get("layer")),
             client_mode=_clean_str(item.get("client_mode")),
+            timing=cleaned_timing,
         ))
 
     conflicts: List[str] = []

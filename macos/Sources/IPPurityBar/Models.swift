@@ -1,5 +1,20 @@
 import Foundation
 
+enum SpeedTier: String, Equatable {
+    case fast
+    case smooth
+    case slow
+    case sluggish
+
+    static func from(networkScore: Int?) -> SpeedTier? {
+        guard let score = networkScore else { return nil }
+        if score >= 90 { return .fast }
+        if score >= 80 { return .smooth }
+        if score >= 60 { return .slow }
+        return .sluggish
+    }
+}
+
 struct DimensionScore: Codable {
     let score: Int?
     let status: String
@@ -97,6 +112,7 @@ struct PurityReport: Codable {
 
     var primaryChecks: [CheckItem] { checks.filter { $0.layer != "supplemental" } }
     var supplementalChecks: [CheckItem] { checks.filter { $0.layer == "supplemental" } }
+    var speedTier: SpeedTier? { SpeedTier.from(networkScore: dimensions?["network"]?.score) }
 
     var locationSummary: String {
         [country, city].filter { !$0.isEmpty }.joined(separator: " ")
@@ -220,6 +236,45 @@ struct AgentServiceStatus: Identifiable {
     let detail: String
 }
 
+struct ProbeTiming: Codable, Equatable {
+    let connectMs: Int?
+    let tlsMs: Int?
+    let ttfbMs: Int?
+    let totalMs: Int?
+    let warmTtfbMs: Int?
+    let warmMs: Int?
+    let reused: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case connectMs = "connect_ms"
+        case tlsMs = "tls_ms"
+        case ttfbMs = "ttfb_ms"
+        case totalMs = "total_ms"
+        case warmTtfbMs = "warm_ttfb_ms"
+        case warmMs = "warm_ms"
+        case reused
+    }
+
+    /// 仅当第二次请求实际复用了 TCP/TLS 连接时返回热连接 TTFB（或热总耗时）。
+    var effectiveWarmMs: Int? {
+        guard reused == true else { return nil }
+        if let ttfb = warmTtfbMs, ttfb >= 0 { return ttfb }
+        if let total = warmMs, total >= 0 { return total }
+        return nil
+    }
+
+    func compactSummary(l10n: L10n) -> String? {
+        var parts: [String] = []
+        if let c = connectMs, c >= 0 { parts.append("TCP \(c)ms") }
+        if let t = tlsMs, t >= 0 { parts.append("TLS \(t)ms") }
+        if let ttfb = ttfbMs, ttfb >= 0 { parts.append("TTFB \(ttfb)ms") }
+        if let warm = effectiveWarmMs {
+            parts.append(l10n.warmLatencyLabel(warm))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
 struct CheckItem: Codable, Identifiable {
     let checkId: String?
     let name: String
@@ -232,6 +287,7 @@ struct CheckItem: Codable, Identifiable {
     let latencyMs: Int?
     let layer: String?
     let clientMode: String?
+    let timing: ProbeTiming?
 
     enum CodingKeys: String, CodingKey {
         case checkId = "id"
@@ -240,6 +296,7 @@ struct CheckItem: Codable, Identifiable {
         case latencyMs = "latency_ms"
         case layer
         case clientMode = "client_mode"
+        case timing
     }
 
     init(
@@ -253,7 +310,8 @@ struct CheckItem: Codable, Identifiable {
         reasonCode: String? = nil,
         latencyMs: Int? = nil,
         layer: String? = nil,
-        clientMode: String? = nil
+        clientMode: String? = nil,
+        timing: ProbeTiming? = nil
     ) {
         self.checkId = checkId
         self.name = name
@@ -266,6 +324,7 @@ struct CheckItem: Codable, Identifiable {
         self.latencyMs = latencyMs
         self.layer = layer
         self.clientMode = clientMode
+        self.timing = timing
     }
 
     var id: String {

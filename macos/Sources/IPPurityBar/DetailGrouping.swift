@@ -54,6 +54,8 @@ struct ReportDetailGroups {
     let networkPrimaryAPIs: [CheckItem]
     /// 网络维度有效核心 API 的平均延迟（毫秒，排除传输失败与未计分项）
     let networkAverageLatencyMs: Int?
+    /// 网络维度有效核心 API 的热连接复用平均延迟（仅统计 reused == true 的真实复用样本）
+    let networkWarmAverageLatencyMs: Int?
     /// 第 4 组中需要显性提示的异常补充项（仅限独立路径 supplemental 且为 fail/warn，非取消）
     let notableSupplementalAlerts: [CheckItem]
     /// 第 4 组中默认折叠的未计分/跳过/取消/非目标服务/普通补充项
@@ -65,6 +67,7 @@ struct ReportDetailGroups {
         let notableAlerts: [CheckItem]
         let collapsedUnscored: [CheckItem]
         let averageLatencyMs: Int?
+        let warmAverageLatencyMs: Int?
     }
 
     func slice(for dimension: DetailDimension) -> DimensionSlice {
@@ -76,7 +79,8 @@ struct ReportDetailGroups {
                 scored: reputation,
                 notableAlerts: notableSupplementalAlerts.filter(matches),
                 collapsedUnscored: collapsedUnscored.filter(matches),
-                averageLatencyMs: nil
+                averageLatencyMs: nil,
+                warmAverageLatencyMs: nil
             )
         case .services:
             matches = { CheckClassification.bucket(for: $0) == .services }
@@ -84,7 +88,8 @@ struct ReportDetailGroups {
                 scored: servicesAndNetwork,
                 notableAlerts: notableSupplementalAlerts.filter(matches),
                 collapsedUnscored: collapsedUnscored.filter(matches),
-                averageLatencyMs: nil
+                averageLatencyMs: nil,
+                warmAverageLatencyMs: nil
             )
         case .network:
             matches = { CheckClassification.isPrimaryAPI($0) }
@@ -92,7 +97,8 @@ struct ReportDetailGroups {
                 scored: networkPrimaryAPIs,
                 notableAlerts: notableSupplementalAlerts.filter(matches),
                 collapsedUnscored: collapsedUnscored.filter(matches),
-                averageLatencyMs: networkAverageLatencyMs
+                averageLatencyMs: networkAverageLatencyMs,
+                warmAverageLatencyMs: networkWarmAverageLatencyMs
             )
         case .consistency:
             matches = { CheckClassification.bucket(for: $0) == .consistency }
@@ -100,7 +106,8 @@ struct ReportDetailGroups {
                 scored: consistency,
                 notableAlerts: notableSupplementalAlerts.filter(matches),
                 collapsedUnscored: collapsedUnscored.filter(matches),
-                averageLatencyMs: nil
+                averageLatencyMs: nil,
+                warmAverageLatencyMs: nil
             )
         }
     }
@@ -162,12 +169,24 @@ struct ReportDetailGroups {
         }
 
         let allowLegacyLatencyFallback = (report.schemaVersion ?? 1) < 2
-        let validLatencies: [Int] = netAPIs.compactMap { item in
-            CheckClassification.validNetworkLatencyMs(for: item, allowLegacyFallback: allowLegacyLatencyFallback)
+        var validLatencies: [Int] = []
+        var validWarmLatencies: [Int] = []
+        for item in netAPIs {
+            guard let ms = CheckClassification.validNetworkLatencyMs(
+                for: item,
+                allowLegacyFallback: allowLegacyLatencyFallback
+            ) else { continue }
+            validLatencies.append(ms)
+            if let warmMs = item.timing?.effectiveWarmMs {
+                validWarmLatencies.append(warmMs)
+            }
         }
-        let avgLatency: Int? = validLatencies.isEmpty
-            ? nil
-            : Int((Double(validLatencies.reduce(0, +)) / Double(validLatencies.count)).rounded())
+        func roundedAverage(_ values: [Int]) -> Int? {
+            guard !values.isEmpty else { return nil }
+            return Int((Double(values.reduce(0, +)) / Double(values.count)).rounded())
+        }
+        let avgLatency = roundedAverage(validLatencies)
+        let warmAvgLatency = roundedAverage(validWarmLatencies)
 
         return ReportDetailGroups(
             reputation: rep,
@@ -175,6 +194,7 @@ struct ReportDetailGroups {
             consistency: con,
             networkPrimaryAPIs: netAPIs,
             networkAverageLatencyMs: avgLatency,
+            networkWarmAverageLatencyMs: warmAvgLatency,
             notableSupplementalAlerts: notable,
             collapsedUnscored: collapsed
         )

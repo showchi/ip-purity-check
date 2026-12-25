@@ -210,4 +210,73 @@ final class DetailGroupingTests: XCTestCase {
         XCTAssertEqual(AppVersion.displayString(infoDictionary: ["CFBundleShortVersionString": "   "]), "dev")
         XCTAssertEqual(AppVersion.displayString(infoDictionary: nil), "dev")
     }
+
+    func testProbeTimingDecodingAndWarmAverageCalculation() throws {
+        let json = """
+        {
+          "id": "openai_api",
+          "name": "服务: OpenAI / Codex API",
+          "status": "pass",
+          "summary": "可达 (HTTP 401, 340ms)",
+          "details": "",
+          "penalty": 0,
+          "critical": false,
+          "reason_code": "",
+          "latency_ms": 340,
+          "layer": "L1",
+          "client_mode": "curl",
+          "timing": {
+            "connect_ms": 82,
+            "tls_ms": 145,
+            "ttfb_ms": 320,
+            "total_ms": 340,
+            "warm_ttfb_ms": 112,
+            "warm_ms": 120,
+            "reused": true
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(CheckItem.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.timing?.effectiveWarmMs, 112)
+        XCTAssertEqual(decoded.timing?.compactSummary(l10n: L10n(en: false)), "TCP 82ms · TLS 145ms · TTFB 320ms · 热连 112ms")
+        XCTAssertEqual(decoded.timing?.compactSummary(l10n: L10n(en: true)), "TCP 82ms · TLS 145ms · TTFB 320ms · Warm 112ms")
+
+        let notReusedTiming = ProbeTiming(connectMs: 90, tlsMs: 130, ttfbMs: 300, totalMs: 310, warmTtfbMs: 290, warmMs: 305, reused: false)
+        XCTAssertNil(notReusedTiming.effectiveWarmMs)
+        XCTAssertEqual(notReusedTiming.compactSummary(l10n: L10n(en: false)), "TCP 90ms · TLS 130ms · TTFB 300ms")
+
+        let checks: [CheckItem] = [
+            decoded,
+            CheckItem(
+                checkId: "claude_api", name: "Claude", status: "pass", summary: "460ms", details: "",
+                latencyMs: 460, layer: "L1",
+                timing: ProbeTiming(connectMs: 100, tlsMs: 160, ttfbMs: 440, totalMs: 460, warmTtfbMs: 148, warmMs: 155, reused: true)
+            ),
+            CheckItem(
+                checkId: "google_gemini_api", name: "Gemini", status: "pass", summary: "310ms", details: "",
+                latencyMs: 310, layer: "L1",
+                timing: notReusedTiming
+            ),
+        ]
+        let groups = ReportDetailGroups.build(from: makeReport(checks: checks))
+        XCTAssertEqual(groups.networkAverageLatencyMs, 370)
+        XCTAssertEqual(groups.networkWarmAverageLatencyMs, 130) // (112 + 148) / 2, excludes reused=false
+        XCTAssertEqual(groups.slice(for: .network).warmAverageLatencyMs, 130)
+    }
+
+    func testSpeedTierMappingAndLocalization() {
+        XCTAssertNil(SpeedTier.from(networkScore: nil))
+        XCTAssertEqual(SpeedTier.from(networkScore: 95), .fast)
+        XCTAssertEqual(SpeedTier.from(networkScore: 80), .smooth)
+        XCTAssertEqual(SpeedTier.from(networkScore: 79), .slow)
+        XCTAssertEqual(SpeedTier.from(networkScore: 60), .slow)
+        XCTAssertEqual(SpeedTier.from(networkScore: 52), .sluggish)
+
+        let zh = L10n(en: false)
+        let en = L10n(en: true)
+        XCTAssertEqual(zh.speedTierLabel(.fast), "极速")
+        XCTAssertEqual(zh.speedTierLabel(.sluggish), "卡顿")
+        XCTAssertEqual(en.speedTierLabel(.smooth), "Smooth")
+        XCTAssertEqual(en.speedTierLabel(.slow), "Slow")
+    }
 }

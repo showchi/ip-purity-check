@@ -200,7 +200,7 @@ class TestClassificationAndScoring(unittest.TestCase):
 
         report = ipc.run_all_checks("http://127.0.0.1:7890", "cli (--proxy)", False, 5.0)
         self.assertEqual(report.schema_version, 2)
-        self.assertEqual(report.scoring_version, "2.0")
+        self.assertEqual(report.scoring_version, "2.1")
         self.assertEqual(report.assessment_mode, "enriched")
         self.assertEqual(report.verdict, "PASS")
         self.assertEqual(report.score, 100)
@@ -512,7 +512,7 @@ class TestScoringV2(unittest.TestCase):
             "consistency": DimensionScore(score=50, status="fail", evidence_level="full"),
         }
         overall = compute_weighted_overall_score(dims)
-        self.assertEqual(overall, 92)
+        self.assertEqual(overall, 95)
         verdict, _, _, _ = decide_overall_verdict(
             overall, dims, list(self._base_checks().values()), "enriched", "203.0.113.10", "US",
         )
@@ -1627,7 +1627,7 @@ class TestAuditRound8Regressions(unittest.TestCase):
             ipc.HttpResponse(ok=False, status=0, error="Connection reset by peer", error_type="CONNECTION_RESET", latency_ms=120),
         )
         dim_net = score_network({"openai_api": r_reset}, target_services=("codex",))
-        self.assertEqual(dim_net.score, 80)
+        self.assertEqual(dim_net.score, 0)
         self.assertIn("CONNECTION_RESET", dim_net.reason_codes)
 
         # L02: service assessment preserves L1 layer for transport failures
@@ -1994,14 +1994,14 @@ class TestAuditRound13Regressions(unittest.TestCase):
                 self.assertEqual(result.status, expected)
 
     def test_supplemental_egress_cannot_cross_fail_threshold(self):
-        checks = [{"id": rid, "status": "fail", "reason_code": "REPUTATION_HIGH_RISK", "penalty": 25}
+        checks = [{"id": rid, "status": "fail", "reason_code": "REPUTATION_HIGH_RISK", "penalty": 28}
                   for rid in ("ipqs", "abuseipdb")]
         for probe in ipc.SERVICE_PROBES:
             primary = probe["id"] in ipc.TARGET_PRIMARY_API_IDS
             denied = "WEB_ACCESS_DENIED" if probe["kind"] == "web" else "API_ACCESS_DENIED"
             checks.append({"id": probe["id"], "status": "warn" if primary else "fail",
                            "reason_code": "SLOW_RESPONSE" if primary else denied,
-                           "penalty": 3 if primary else 12, "latency_ms": 5000})
+                           "penalty": 3 if primary else 12, "latency_ms": 1200})
         payload = {"ipv4": "192.0.2.1", "country": "CN", "ip_type": "proxy/vpn", "checks": checks}
         baseline = ipc.recompute_report_from_dict(payload)
         self.assertEqual((baseline.score, baseline.verdict), (57, "WARN"))
@@ -2798,7 +2798,8 @@ class TestAuditRound23Regressions(unittest.TestCase):
                 self.assertIn(hint, card.detail)
 
     def test_weighted_half_points(self):
-        for scores, expected in (((88, 96, 100, 94), 94), ((88, 96, 100, 74), 90)):
+        # 35/30/25/10 权重下精确验证 90.5 -> 90 与 91.5 -> 92 的偶数舍入
+        for scores, expected in (((90, 90, 92, 90), 90), ((90, 90, 96, 90), 92)):
             dims = {k: ipc.DimensionScore(v, "pass", "full") for k, v in zip(
                 ("reputation", "services", "network", "consistency"), scores)}
             self.assertEqual(ipc.compute_weighted_overall_score(dims), expected)
@@ -2942,6 +2943,230 @@ class TestAuditRound24Regressions(unittest.TestCase):
         self.assertEqual(ag_card.status, "warn")
         self.assertIn("OAuth 需验证", ag_card.detail)
         self.assertTrue(any("Cloudflare" in rec for rec in report.recommendations))
+
+    @patch("ip_purity_check.cli.shutil.which", return_value="/usr/bin/curl")
+    @patch("ip_purity_check.cli.subprocess.run")
+    def test_http_via_curl_parses_stage_timings_and_warm_reuse(self, mock_run, _mock_which) -> None:
+        mock_run.return_value = type(
+            "Proc", (), {
+                "returncode": 0,
+                "stdout": (
+                    "HTTP/2 401\r\ncontent-type: application/json\r\n\r\n"
+                    '{"error":"unauthorized"}'
+                    "\n__CURL_META__:401:0.340:0.082:0.227:0.320:1:0"
+                    "\n__CURL_WARM_META__:401:0.120:0.112:0:0"
+                ),
+                "stderr": "",
+            }
+        )()
+        resp = ipc._http_via_curl(
+            "https://api.openai.com/v1/models", "http://127.0.0.1:7890", False, 6.0,
+            include_headers=True, warm_probe=True,
+        )
+        self.assertTrue(resp.ok)
+        self.assertEqual(resp.status, 401)
+        self.assertEqual(resp.latency_ms, 340)
+        self.assertEqual(resp.connect_ms, 82)
+        self.assertEqual(resp.tls_ms, 145)
+        self.assertEqual(resp.ttfb_ms, 320)
+        self.assertEqual(resp.warm_latency_ms, 120)
+        self.assertEqual(resp.warm_ttfb_ms, 112)
+        self.assertIs(resp.connection_reused, True)
+        cmd = mock_run.call_args.args[0]
+        stdin_cfg = mock_run.call_args.kwargs["input"]
+        self.assertIn("--fail-early", cmd)
+        self.assertIn("\nnext\n", stdin_cfg)
+        self.assertIn('proxy = "http://127.0.0.1:7890"', stdin_cfg)
+
+    @patch("ip_purity_check.cli.shutil.which", return_value="/usr/bin/curl")
+    @patch("ip_purity_check.cli.subprocess.run")
+    def test_http_via_curl_warm_timeout_preserves_successful_cold_probe(self, mock_run, _mock_which) -> None:
+        # 冷探测 exitcode=0 成功，热探测超时导致整体 returncode=28 时，不得丢失冷探测结果
+        mock_run.return_value = type(
+            "Proc", (), {
+                "returncode": 28,
+                "stdout": (
+                    "HTTP/2 401\r\n\r\n{}"
+                    "\n__CURL_META__:401:0.410:0.090:0.240:0.390:1:0"
+                    "\n__CURL_WARM_META__:000:4.000:0.000:0:28"
+                ),
+                "stderr": "curl: (28) Operation timed out",
+            }
+        )()
+        resp = ipc._http_via_curl(
+            "https://api.openai.com/v1/models", "", True, 6.0,
+            include_headers=True, warm_probe=True,
+        )
+        self.assertTrue(resp.ok)
+        self.assertEqual(resp.status, 401)
+        self.assertEqual(resp.connect_ms, 90)
+        self.assertEqual(resp.tls_ms, 150)
+        self.assertIsNone(resp.warm_latency_ms)
+        self.assertIsNone(resp.warm_ttfb_ms)
+        self.assertIsNone(resp.connection_reused)
+
+    def test_timing_roundtrip_recompute_validation_and_format(self) -> None:
+        probe = {"id": "openai_api", "name": "OpenAI / Codex API", "url": "https://api.openai.com/v1/models", "kind": "api"}
+        resp = ipc.HttpResponse(
+            ok=True, status=401, latency_ms=340,
+            connect_ms=82, tls_ms=145, ttfb_ms=320,
+            warm_latency_ms=120, warm_ttfb_ms=112, connection_reused=True,
+            client_mode="curl",
+        )
+        chk = ipc.evaluate_service_probe(probe, resp)
+        self.assertEqual(chk.timing, {
+            "connect_ms": 82, "tls_ms": 145, "ttfb_ms": 320, "total_ms": 340,
+            "warm_ttfb_ms": 112, "warm_ms": 120, "reused": True,
+        })
+        self.assertEqual(ipc._format_timing_line(chk.timing), "TCP 82ms · TLS 145ms · TTFB 320ms · 热连 112ms")
+        self.assertEqual(
+            ipc._format_timing_line({**chk.timing, "warm_ttfb_ms": None}),
+            "TCP 82ms · TLS 145ms · TTFB 320ms · 热连 120ms",
+        )
+        self.assertEqual(
+            ipc._format_timing_line({**chk.timing, "reused": False}),
+            "TCP 82ms · TLS 145ms · TTFB 320ms",
+        )
+
+        # 重算完整保留 timing 并拒绝非法 timing
+        report_dict = {
+            "schema_version": 2,
+            "ipv4": "203.0.113.20",
+            "country": "US",
+            "ip_type": "isp/residential",
+            "checks": [
+                {"id": "egress_ip", "name": "出口 IP 与地区", "status": "pass", "summary": "US", "layer": "egress"},
+                asdict(chk),
+                {"id": "openai_web", "name": "服务: ChatGPT Web", "status": "pass", "summary": "ok", "latency_ms": 200, "layer": "L1"},
+            ],
+        }
+        recomputed = ipc.recompute_report_from_dict(report_dict, target_services=("codex",))
+        re_api = next(c for c in recomputed.checks if c.id == "openai_api")
+        self.assertEqual(re_api.timing, chk.timing)
+        self.assertIn("耗时拆解: TCP 82ms · TLS 145ms · TTFB 320ms · 热连 112ms", ipc.format_report(recomputed, use_color=False))
+
+        bad_dict = json.loads(json.dumps(report_dict))
+        bad_dict["checks"][1]["timing"] = {"connect_ms": -5}
+        with self.assertRaises(ValueError):
+            ipc.recompute_report_from_dict(bad_dict, target_services=("codex",))
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_run_all_checks_enables_warm_probe_only_for_primary_apis(self) -> None:
+        v4 = {
+            "ip": "203.0.113.20", "country": "US", "region": "CA", "city": "San Jose",
+            "asn": "AS12345", "isp": "Test ISP", "org": "Test Org", "timezone": "America/Los_Angeles",
+            "hosting": False, "proxy": False, "mobile": False,
+        }
+        seen_warm: Dict[str, bool] = {}
+
+        def fake_http(url, proxy="", direct=False, timeout=8.0, ip_version=None,
+                      include_headers=False, prefer_browser_tls=False, headers=None, warm_probe=False):
+            seen_warm[url] = warm_probe
+            return ipc.HttpResponse(ok=True, status=200, body="ok", latency_ms=100)
+
+        with patch.object(ipc, "fetch_ipv4_info", return_value=v4), \
+                patch.object(ipc, "fetch_ipv6_info", return_value=("", "")), \
+                patch.object(ipc, "http_get", side_effect=fake_http):
+            ipc.run_all_checks("", "direct", True, 1)
+
+        primary_urls = {p["url"] for p in ipc.SERVICE_PROBES if p["id"] in ipc.TARGET_PRIMARY_API_IDS}
+        for p in ipc.SERVICE_PROBES:
+            self.assertEqual(seen_warm[p["url"]], p["url"] in primary_urls)
+
+    def test_v21_network_scoring_matches_real_node_profiles_and_soft_cap(self) -> None:
+        from ip_purity_check.models import DimensionScore
+        from ip_purity_check.scoring import (
+            compute_weighted_overall_score,
+            network_speed_tier,
+            score_network,
+        )
+
+        def make_apis(specs):
+            result = {}
+            for eid, lat, warm, failed in specs:
+                if failed:
+                    result[eid] = ipc.CheckResult(
+                        eid, "fail", "timeout", id=eid, reason_code="CONNECT_TIMEOUT",
+                        latency_ms=lat, layer="L1",
+                    )
+                else:
+                    result[eid] = ipc.CheckResult(
+                        eid, "pass", "ok", id=eid, latency_ms=lat, layer="L1",
+                        timing={"warm_ttfb_ms": warm, "warm_ms": warm, "reused": True},
+                    )
+            return result
+
+        # 1. 丝滑快线 (Bage JP 样本) -> 100 极速
+        fast = score_network(make_apis([
+            ("openai_api", 402, 276, False), ("claude_api", 274, 114, False),
+            ("google_gemini_api", 539, 264, False), ("antigravity_api", 498, 99, False),
+        ]))
+        self.assertEqual(fast.score, 100)
+        self.assertEqual(fast.status, "pass")
+        self.assertEqual(network_speed_tier(fast.score), "fast")
+        self.assertEqual(network_speed_tier(80), "smooth")
+        self.assertEqual(network_speed_tier(79), "slow")
+
+        # 2. 建连丢包节点 (AWS Osaka 样本) -> ~52 卡顿，短板封顶压到 ~76 WARN（不再是 94）
+        osaka = score_network(make_apis([
+            ("openai_api", 1364, 344, False), ("claude_api", 1920, 187, False),
+            ("google_gemini_api", 801, 218, False), ("antigravity_api", 1739, 448, False),
+        ]))
+        self.assertLess(osaka.score, 60)
+        self.assertEqual(network_speed_tier(osaka.score), "sluggish")
+        osaka_overall = compute_weighted_overall_score({
+            "reputation": DimensionScore(92, "warn", "partial"),
+            "services": DimensionScore(92, "pass", "full"),
+            "network": osaka,
+            "consistency": DimensionScore(100, "pass", "full"),
+        })
+        self.assertLessEqual(osaka_overall, 79)
+        self.assertGreaterEqual(osaka_overall, 58)
+
+        # 3. 1/4 核心 API 挂掉 + 慢响应 -> 网络分极低且低于 30
+        one_down = score_network(make_apis([
+            ("openai_api", 1242, 367, False), ("claude_api", 5006, 0, True),
+            ("google_gemini_api", 2376, 209, False), ("antigravity_api", 1237, 191, False),
+        ]))
+        self.assertLess(one_down.score, 30)
+        self.assertEqual(one_down.status, "fail")
+
+        # 4. 4/4 核心 API 全挂 -> 归零
+        all_down = score_network(make_apis([
+            ("openai_api", 8000, 0, True), ("claude_api", 8000, 0, True),
+            ("google_gemini_api", 8000, 0, True), ("antigravity_api", 8000, 0, True),
+        ]))
+        self.assertEqual(all_down.score, 0)
+        self.assertEqual(all_down.status, "fail")
+
+        # 5. 短板软封顶下限保护：单纯极慢（无关键失败）不会误压入 < 55 FAIL
+        slow_only_overall = compute_weighted_overall_score({
+            "reputation": DimensionScore(100, "pass", "full"),
+            "services": DimensionScore(100, "pass", "full"),
+            "network": DimensionScore(15, "fail", "full"),
+            "consistency": DimensionScore(100, "pass", "full"),
+        })
+        self.assertEqual(slow_only_overall, 58)
+
+    @patch("ip_purity_check.cli.http_get")
+    def test_fetch_ipv6_observation_falls_back_on_http_406(self, mock_http) -> None:
+        calls = []
+
+        def fake_get(url, proxy, direct, timeout=8.0, ip_version=None,
+                     include_headers=False, prefer_browser_tls=False, headers=None, warm_probe=False):
+            calls.append((url, ip_version))
+            if "api6.ipify.org" in url:
+                return ipc.HttpResponse(ok=True, status=200, body=json.dumps({"ip": "2001:db8::1"}))
+            return ipc.HttpResponse(ok=True, status=406, body="Not Acceptable")
+
+        mock_http.side_effect = fake_get
+        obs = ipc.fetch_ipv6_observation("", False, 5.0)
+        self.assertEqual(obs["status"], "observed")
+        self.assertEqual(obs["ip"], "2001:db8::1")
+        self.assertEqual(obs["country"], "")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("v6.ipinfo.io", calls[0][0])
+        self.assertIn("api6.ipify.org", calls[1][0])
 
 
 if __name__ == "__main__":

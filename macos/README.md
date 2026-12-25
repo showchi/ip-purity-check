@@ -5,7 +5,7 @@
 ## 功能
 
 - 菜单栏常驻显示状态盾牌图标 + 当前评分（绿 `PASS` / 黄 `WARN` / 红 `FAIL` / 灰 `UNKNOWN` 或 `—`）；**启动即测**，默认每 **15 分钟**自动刷新
-- **四维评分条（v2.0）**：紧凑展示 **信誉 35% / 服务 35% / 网络 15% / 一致 15%**，兼容读取旧版 v1 JSON 报告
+- **四维评分条（v2.1）与速度档位**：顶栏同步展示结论与速度档位胶囊（`极速 / 流畅 / 偏慢 / 卡顿`），四维条紧凑展示 **信誉 35% / 服务 30% / 网络 25% / 一致 10%**（自动兼容旧版 v2.0 与 v1 JSON 报告），点击任意维度卡可直达聚焦查看对应分组及冷/热连接耗时拆解
 - **2×2 Agent 服务状态卡片**：优先读取 Python 统一输出的 `services` 状态（保留 v1 fallback），独立展示 **Codex / Claude / Gemini / Antigravity** 状态与 API 延迟
 - **内置 Safari 内核探测**：使用临时 `WKWebView`（`.nonPersistent()`）对 `claude.ai` 做只读探测，**与 `curl` 证据并存保留**（新增 `claude_web_safari` 检测项，不覆盖 `claude_api` 自身的 `warn`/`fail` 状态）。*注：自定义代理在 macOS 14+ 下通过 `ProxyConfiguration` 支持 `http` / `socks5`（含账密）。Safari 探测也接受 `socks5h`，按 `socks5` 配置处理，不保证与 curl 的 DNS 解析行为一致。`https://` 自定义代理暂不支持 WKWebView TLS 配置，会显式写入 `skip` 记录（仅保留 CLI 检测结果）。macOS 13 下若设置自定义代理则跳过 `WKWebView` 探测，未设置自定义代理时仍会执行。*
 - **默认折叠检测详情**（固定窗口尺寸不跳动），展开可查看 AbuseIPDB / Scamalytics / IPQS 与全部 8 个 AI 端点明细

@@ -84,7 +84,7 @@ struct MenuBarView: View {
             if let report = service.report {
                 summaryCard(report)
                 if let dims = report.dimensions, !dims.isEmpty {
-                    dimensionsRow(dims)
+                    dimensionsRow(dims, scoringVersion: report.scoringVersion)
                 }
                 agentStatusGrid(report)
                 detailsToggleRow(report)
@@ -258,14 +258,29 @@ struct MenuBarView: View {
                 HStack(spacing: 6) {
                     Text(l.appTitle)
                         .font(.headline)
+                        .lineLimit(1)
                     if let report = service.report {
                         Text(report.verdict)
                             .font(.caption2.bold())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(service.statusColor.opacity(0.18))
                             .foregroundStyle(service.statusColor)
                             .clipShape(Capsule())
+                        if let tier = report.speedTier {
+                            let tierColor = speedTierColor(tier)
+                            Text(l.speedTierLabel(tier))
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(tierColor.opacity(0.15))
+                                .foregroundStyle(tierColor)
+                                .clipShape(Capsule())
+                        }
                     }
                 }
                 if let updated = service.lastUpdated {
@@ -346,12 +361,13 @@ struct MenuBarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    private func dimensionsRow(_ dims: [String: DimensionScore]) -> some View {
+    private func dimensionsRow(_ dims: [String: DimensionScore], scoringVersion: String?) -> some View {
+        let isLegacyV20 = scoringVersion == "2.0"
         let items: [(DetailDimension, String, String)] = [
             (.reputation, l.dimRep, "35%"),
-            (.services, l.dimSvc, "35%"),
-            (.network, l.dimNet, "15%"),
-            (.consistency, l.dimCon, "15%"),
+            (.services, l.dimSvc, isLegacyV20 ? "35%" : "30%"),
+            (.network, l.dimNet, isLegacyV20 ? "15%" : "25%"),
+            (.consistency, l.dimCon, isLegacyV20 ? "15%" : "10%"),
         ]
         return HStack(spacing: 6) {
             ForEach(items, id: \.0) { dimKey, label, weight in
@@ -574,6 +590,9 @@ struct MenuBarView: View {
         let slice = groups.slice(for: dim)
         let subtitle: String? = {
             guard dim == .network else { return nil }
+            if let avg = slice.averageLatencyMs, let warm = slice.warmAverageLatencyMs {
+                return "\(l.networkLatencyBasis) · \(l.networkColdAvgLatency(avg)) · \(l.networkWarmAvgLatency(warm))"
+            }
             if let avg = slice.averageLatencyMs {
                 return "\(l.networkLatencyBasis) · \(l.networkAvgLatency(avg))"
             }
@@ -706,6 +725,12 @@ struct MenuBarView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if let timingLine = item.timing?.compactSummary(l10n: l) {
+                        Text(timingLine)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         }
@@ -819,6 +844,15 @@ struct MenuBarView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(color.opacity(0.12))
         .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func speedTierColor(_ tier: SpeedTier) -> Color {
+        switch tier {
+        case .fast: return .green
+        case .smooth: return .teal
+        case .slow: return .orange
+        case .sluggish: return .red
+        }
     }
 
     private func color(for status: String) -> Color {

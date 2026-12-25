@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 SCHEMA_VERSION = 2
-SCORING_VERSION = "2.0"
+SCORING_VERSION = "2.1"
 
 ALL_TARGET_SERVICES = ("codex", "claude", "gemini", "antigravity")
 
@@ -139,12 +139,12 @@ def has_endpoint_evidence(chk: Optional["CheckResult"]) -> bool:
             and chk.effective_reason_code not in _LOCAL_OR_PROXY_REASONS)
 
 
-# 初始维度权重（按二次复核建议保留 35/35/15/15 作为初始参数）
+# v2.1 维度权重（35/30/25/10：释放出口一致保底权重给区分度更高的网络质量）
 DIMENSION_WEIGHTS: Dict[str, float] = {
     "reputation": 0.35,
-    "services": 0.35,
-    "network": 0.15,
-    "consistency": 0.15,
+    "services": 0.30,
+    "network": 0.25,
+    "consistency": 0.10,
 }
 
 # 各维度 PASS 最低门槛（任一适用维度低于门槛，综合结论最多为 WARN）
@@ -166,6 +166,12 @@ class HttpResponse:
     error: str = ""
     error_type: str = ""
     client_mode: str = ""
+    connect_ms: Optional[int] = None
+    tls_ms: Optional[int] = None
+    ttfb_ms: Optional[int] = None
+    warm_latency_ms: Optional[int] = None
+    warm_ttfb_ms: Optional[int] = None
+    connection_reused: Optional[bool] = None
 
 
 @dataclass
@@ -181,6 +187,7 @@ class CheckResult:
     latency_ms: Optional[int] = None
     layer: str = ""  # "L1" | "L2" | "reputation" | "egress"
     client_mode: str = ""  # "curl" | "urllib" | "browser-tls" | "webkit"
+    timing: Optional[Dict[str, Any]] = None
 
     @property
     def effective_reason_code(self) -> str:

@@ -25,6 +25,30 @@ def _clamp_score(val: float) -> int:
     return max(0, min(100, int(round(val))))
 
 
+def _piecewise_linear(val: float, points: Tuple[Tuple[float, float], ...]) -> float:
+    """按有序 (x, y) 控制点做连续分段线性插值，避免阶梯断崖跳变。"""
+    if val <= points[0][0]:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if val <= x1:
+            ratio = (val - x0) / (x1 - x0) if x1 > x0 else 1.0
+            return y0 + (y1 - y0) * ratio
+    return points[-1][1]
+
+
+def network_speed_tier(score: Optional[int]) -> Optional[str]:
+    """根据网络质量维度分映射语言无关的速度档位码（fast / smooth / slow / sluggish）。"""
+    if score is None:
+        return None
+    if score >= 90:
+        return "fast"
+    if score >= 80:
+        return "smooth"
+    if score >= 60:
+        return "slow"
+    return "sluggish"
+
+
 def _status_from_score(score: Optional[int], threshold: int) -> str:
     if score is None:
         return "unknown"
@@ -181,7 +205,7 @@ def score_network(
     checks_by_id: Dict[str, CheckResult],
     target_services: Tuple[str, ...] = ALL_TARGET_SERVICES,
 ) -> DimensionScore:
-    """仅基于有效 API 端点的请求耗时与连接失败评分，不虚构稳定性/丢包率。"""
+    """v2.1 网络质量评分：按传输失败比例 + 冷连均延平滑 Apdex + 尾延迟毛刺 + 热连均延计算。"""
     api_ids: List[str] = []
     for svc_id in ALL_TARGET_SERVICES:
         if svc_id not in target_services:
@@ -192,6 +216,7 @@ def score_network(
             api_ids.append(eid)
 
     latencies: List[int] = []
+    warm_latencies: List[int] = []
     timeouts = 0
     reasons: List[str] = []
 
@@ -217,23 +242,46 @@ def score_network(
                 reasons.append(reason)
         elif chk.latency_ms is not None and chk.latency_ms >= 0:
             latencies.append(chk.latency_ms)
+            timing = chk.timing
+            if isinstance(timing, dict) and timing.get("reused") is True:
+                warm_val = timing.get("warm_ttfb_ms")
+                if warm_val is None:
+                    warm_val = timing.get("warm_ms")
+                if isinstance(warm_val, int) and not isinstance(warm_val, bool) and warm_val >= 0:
+                    warm_latencies.append(warm_val)
 
-    if not latencies and timeouts == 0:
+    total_observed = len(latencies) + timeouts
+    if total_observed == 0:
         return DimensionScore(score=None, status="unknown", evidence_level="none", reason_codes=reasons or ["PROBE_ERROR"])
 
-    penalty = timeouts * 20
-    if latencies:
-        avg_ms = sum(latencies) / len(latencies)
-        if avg_ms > 4000:
-            penalty += 30
-        elif avg_ms > 2500:
-            penalty += 18
-        elif avg_ms > 1500:
-            penalty += 8
+    # 1. 传输失败按观测比例重罚（全部失败归 0，单目标失败归 0）
+    penalty = 100.0 * timeouts / total_observed
 
-    dim_score = _clamp_score(100 - penalty)
+    if latencies:
+        # 2. 冷连接均延平滑分段扣分（500ms 覆盖优质专线与美西物理下限，500-2500ms 拉开梯度）
+        avg_ms = sum(latencies) / len(latencies)
+        penalty += _piecewise_linear(
+            avg_ms,
+            ((500.0, 0.0), (900.0, 18.0), (1500.0, 42.0), (2500.0, 65.0), (4000.0, 75.0)),
+        )
+        # 3. 尾延迟毛刺惩罚（捕捉 1000ms+ TCP SYN 丢包重传造成的单点卡顿）
+        max_ms = max(latencies)
+        if max_ms > 2200:
+            penalty += 12.0
+        elif max_ms > 1500:
+            penalty += 6.0
+
+    if warm_latencies:
+        # 4. 真实复用连接的热连均延（反映基础地理/链路 RTT 底噪）
+        warm_avg = sum(warm_latencies) / len(warm_latencies)
+        penalty += _piecewise_linear(
+            warm_avg,
+            ((250.0, 0.0), (500.0, 10.0), (1000.0, 22.0), (1500.0, 25.0)),
+        )
+
+    dim_score = _clamp_score(100.0 - penalty)
     dim_status = _status_from_score(dim_score, DIMENSION_PASS_THRESHOLDS["network"])
-    evidence_level = "full" if (len(latencies) + timeouts) == len(api_ids) else "partial"
+    evidence_level = "full" if total_observed == len(api_ids) else "partial"
     return DimensionScore(score=dim_score, status=dim_status, evidence_level=evidence_level, reason_codes=reasons)
 
 
@@ -304,7 +352,7 @@ def score_consistency(
 
 
 def compute_weighted_overall_score(dimensions: Dict[str, DimensionScore]) -> Optional[int]:
-    """仅在全部四个维度均有可计算分值时计算加权综合分；绝不重分配缺失权重。"""
+    """计算四维加权综合分；缺失维度不重分配权重，网络维度低于门槛时施加短板软封顶（下限保护 58）。"""
     # 先累计整数百分比，避免 93.5 在逐项浮点加权后变成 93.499999…。
     total = 0
     for dim_name, weight in DIMENSION_WEIGHTS.items():
@@ -312,4 +360,13 @@ def compute_weighted_overall_score(dimensions: Dict[str, DimensionScore]) -> Opt
         if dim is None or dim.score is None:
             return None
         total += dim.score * round(weight * 100)
-    return _clamp_score(total / 100)
+    weighted = _clamp_score(total / 100)
+
+    # 木桶短板约束：当网络质量低于 PASS 门槛（60）时，避免其余维度长板把明显卡顿节点拉回 85+；
+    # 同时设下限 58，确保单纯偏慢不会把无关键失败的干净节点误压入 < 55 FAIL。
+    net_dim = dimensions.get("network")
+    net_threshold = DIMENSION_PASS_THRESHOLDS["network"]
+    if net_dim is not None and net_dim.score is not None and net_dim.score < net_threshold:
+        soft_cap = max(58, net_dim.score + 24)
+        return min(weighted, soft_cap)
+    return weighted
