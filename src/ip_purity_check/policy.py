@@ -8,7 +8,6 @@ from .models import (
     ALL_SERVICE_ENDPOINT_IDS,
     ALL_TARGET_SERVICES,
     DIMENSION_PASS_THRESHOLDS,
-    ENDPOINT_TO_SERVICE,
     REPUTATION_REASONS,
     SERVICE_ENDPOINTS_MAP,
     TRANSPORT_FAIL_CODES,
@@ -19,6 +18,8 @@ from .models import (
     has_endpoint_evidence,
     has_usable_result,
     is_scorable_check,
+    service_auxiliary_endpoints,
+    target_endpoint_ids as resolve_target_endpoint_ids,
 )
 
 
@@ -49,7 +50,6 @@ def assess_services(
     for svc_id in ALL_TARGET_SERVICES:
         cfg = SERVICE_ENDPOINTS_MAP[svc_id]
         api = checks_by_id.get(cfg["primary_api"])
-        aux = checks_by_id.get(cfg["auxiliary"])
         is_target = svc_id in target_set
         reasons: List[str] = []
         proxy_auth = api is not None and api.effective_reason_code == "PROXY_AUTH_REQUIRED"
@@ -62,16 +62,40 @@ def assess_services(
             ))
             continue
 
-        aux_eff = aux if is_scorable_check(aux) else None
         safari = checks_by_id.get("claude_web_safari") if svc_id == "claude" else None
-        for check in (api, aux_eff, safari):
-            reason = check.effective_reason_code if check else ""
+        raw_aux_entries: List[Tuple[Optional[CheckResult], str]] = [
+            (checks_by_id.get(eid), label) for eid, label in service_auxiliary_endpoints(svc_id)
+        ]
+
+        # 保持主 API -> 辅助端点 -> Safari 的原因码收集顺序
+        api_reason = api.effective_reason_code
+        if api_reason:
+            reasons.append(api_reason)
+
+        aux_effs: List[Tuple[CheckResult, str]] = []
+        for aux_chk, aux_label in raw_aux_entries:
+            if not is_scorable_check(aux_chk):
+                continue
+            reason = aux_chk.effective_reason_code
             if reason and reason not in reasons:
                 reasons.append(reason)
+            if svc_id == "claude" and aux_chk.id == "claude_web" and has_endpoint_evidence(safari) and not has_usable_result(aux_chk):
+                # 保留 curl 原因，交由下方 Safari 合并逻辑给出 Web 结果。
+                continue
+            aux_effs.append((aux_chk, aux_label))
 
-        if has_endpoint_evidence(safari) and not has_usable_result(aux_eff):
-            # 保留 curl 原因，交由下方 Safari 合并逻辑给出 Web 结果。
-            aux_eff = None
+        if safari:
+            safari_reason = safari.effective_reason_code
+            if safari_reason and safari_reason not in reasons:
+                reasons.append(safari_reason)
+
+        failed_aux = next(((a, lbl) for a, lbl in aux_effs if a.status == "fail"), None)
+        proxy_auth_aux = next(((a, lbl) for a, lbl in aux_effs if a.effective_reason_code == "PROXY_AUTH_REQUIRED"), None)
+        unknown_aux = next(((a, lbl) for a, lbl in aux_effs if a.status == "unknown"), None)
+        ordered_warn_auxs = sorted(
+            ((a, lbl) for a, lbl in aux_effs if a.status == "warn"),
+            key=lambda pair: pair[0].effective_reason_code in ("", "SLOW_RESPONSE"),
+        )
 
         if api.status == "unknown":
             status, layer, detail = "unknown", api.layer or "L1", "未知"
@@ -82,45 +106,44 @@ def assess_services(
                 status, detail = "fail", "网络异常"
             else:
                 status, detail = "fail", "API 受阻"
-        elif aux_eff and aux_eff.status == "fail":
-            layer = aux_eff.layer or "L2"
-            if aux_eff.effective_reason_code in TRANSPORT_FAIL_CODES:
-                status, detail = "fail", f"{cfg['aux_label']} 网络异常"
+        elif failed_aux is not None:
+            aux_chk, aux_label = failed_aux
+            layer = aux_chk.layer or "L2"
+            if aux_chk.effective_reason_code in TRANSPORT_FAIL_CODES:
+                status, detail = "fail", f"{aux_label} 网络异常"
             else:
-                status, detail = "fail", f"{cfg['aux_label']} 受阻"
+                status, detail = "fail", f"{aux_label} 受阻"
         elif proxy_auth:
             status, layer, detail = "warn", "L1", "代理需要认证"
-        elif aux_eff and aux_eff.effective_reason_code == "PROXY_AUTH_REQUIRED":
-            status, layer, detail = "warn", "L1", f"{cfg['aux_label']} 代理需要认证"
-        elif aux_eff and aux_eff.status == "unknown":
-            status, layer, detail = "unknown", aux_eff.layer or "L1", "未知"
-        elif aux_eff and aux_eff.status == "warn" and api.status == "warn":
+        elif proxy_auth_aux is not None:
+            _, aux_label = proxy_auth_aux
+            status, layer, detail = "warn", "L1", f"{aux_label} 代理需要认证"
+        elif unknown_aux is not None:
+            aux_chk, _ = unknown_aux
+            status, layer, detail = "unknown", aux_chk.layer or "L1", "未知"
+        elif ordered_warn_auxs and api.status == "warn":
             # X04: 主 API 与辅助端点同时告警时，优先展示主导告警并保留次要提示
+            lead_aux, _ = ordered_warn_auxs[0]
             api_severe = api.effective_reason_code not in ("", "SLOW_RESPONSE")
-            aux_severe = aux_eff.effective_reason_code not in ("", "SLOW_RESPONSE")
+            aux_severe = lead_aux.effective_reason_code not in ("", "SLOW_RESPONSE")
             api_hint = _warning_hint(api, "API")
-            aux_hint = _warning_hint(aux_eff, cfg["aux_label"])
+            aux_hints = [_warning_hint(a, lbl) for a, lbl in ordered_warn_auxs]
             status = "warn"
             if api_severe or not aux_severe:
                 layer = api.layer or "L2"
-                detail = f"{api_hint} · {aux_hint}"
+                detail = " · ".join([api_hint, *aux_hints])
             else:
-                layer = aux_eff.layer or "L2"
-                detail = f"{aux_hint} · {api_hint}"
-        elif aux_eff and aux_eff.status == "warn":
-            status, layer = "warn", aux_eff.layer or "L2"
-            hint = _warning_hint(aux_eff, cfg["aux_label"])
+                layer = lead_aux.layer or "L2"
+                detail = " · ".join([*aux_hints, api_hint])
+        elif ordered_warn_auxs:
+            lead_aux, _ = ordered_warn_auxs[0]
+            status, layer = "warn", lead_aux.layer or "L2"
+            hint = " · ".join(_warning_hint(a, lbl) for a, lbl in ordered_warn_auxs)
             detail = f"{latency}ms · {hint}" if latency is not None else hint
         elif api.status == "warn":
             status, layer = "warn", api.layer or "L1"
             hint = _warning_hint(api, "API")
             detail = f"{latency}ms · {hint}" if latency is not None else hint
-        elif aux_eff and aux_eff.status == "pass":
-            status, layer = "pass", "L1"
-            if svc_id == "antigravity":
-                detail = f"{latency}ms · 网关可达" if latency is not None else "网关可达"
-            else:
-                detail = f"{latency}ms" if latency is not None else "正常"
         elif api.status == "pass":
             status, layer = "pass", "L1"
             if svc_id == "antigravity":
@@ -224,11 +247,7 @@ def decide_overall_verdict(
 
     # 1. 已确认关键失败优先判定 FAIL（保留原始分，不强压至 54 分）；忽略非目标服务的失败
     target_set = set(target_services)
-    target_endpoint_ids = {
-        eid
-        for eid, svc_id in ENDPOINT_TO_SERVICE.items()
-        if svc_id in target_set
-    }
+    target_endpoint_ids = resolve_target_endpoint_ids(target_set)
     target_service_failed = any(
         is_scorable_check(chk := checks_by_id.get(eid)) and chk.status == "fail"
         for eid in target_endpoint_ids

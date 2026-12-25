@@ -17,6 +17,7 @@ from .models import (
     has_endpoint_evidence,
     has_usable_result,
     is_scorable_check,
+    service_auxiliary_endpoints,
 )
 
 
@@ -120,8 +121,7 @@ def score_services(
         if svc_id not in target_services:
             continue
         cfg = SERVICE_ENDPOINTS_MAP[svc_id]
-        for key in ("primary_api", "auxiliary"):
-            eid = cfg[key]
+        for eid in (cfg["primary_api"], *(aeid for aeid, _ in service_auxiliary_endpoints(svc_id))):
             if eid and eid not in seen_endpoints:
                 seen_endpoints.append(eid)
 

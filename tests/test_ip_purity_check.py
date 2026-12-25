@@ -2872,6 +2872,7 @@ class TestAuditRound24Regressions(unittest.TestCase):
             self.assertEqual(svcs["codex"].layer, "L2")
             self.assertIn(label, svcs["codex"].detail)
             self.assertIn("Web 响应偏慢", svcs["codex"].detail)
+            self.assertEqual(svcs["codex"].reason_codes, [rcode, "SLOW_RESPONSE"])
 
     def test_x07_recompute_regenerates_manual_links_for_current_ipv4(self) -> None:
         r = ipc.recompute_report_from_dict({
@@ -2883,6 +2884,64 @@ class TestAuditRound24Regressions(unittest.TestCase):
         })
         self.assertTrue(any("192.0.2.2" in x["url"] for x in r.manual_links))
         self.assertFalse(any("192.0.2.1" in x["url"] for x in r.manual_links))
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_antigravity_shares_google_oauth_without_double_penalty(self) -> None:
+        v4 = {
+            "ip": "203.0.113.20", "country": "US", "region": "CA", "city": "San Jose",
+            "asn": "AS12345", "isp": "Test ISP", "org": "Test Org", "timezone": "America/Los_Angeles",
+            "hosting": False, "proxy": False, "mobile": False,
+        }
+
+        def fake_http(url, *args, **kwargs):
+            if "accounts.google.com" in url:
+                return ipc.HttpResponse(ok=True, status=403, body="Access denied", latency_ms=120)
+            return ipc.HttpResponse(ok=True, status=200, body="ok", latency_ms=100)
+
+        with patch.object(ipc, "fetch_ipv4_info", return_value=v4), \
+                patch.object(ipc, "fetch_ipv6_info", return_value=("", "")), \
+                patch.object(ipc, "http_get", side_effect=fake_http):
+            ag_only = ipc.run_all_checks("", "direct", True, 1, ("antigravity",))
+            both = ipc.run_all_checks("", "direct", True, 1, ("gemini", "antigravity"))
+
+        # 仅选 antigravity 时，google_oauth 受阻必须反映在服务卡片与总评中
+        ag_card = next(s for s in ag_only.services if s.id == "antigravity")
+        self.assertEqual(ag_card.status, "fail")
+        self.assertEqual(ag_card.detail, "OAuth 受阻")
+        self.assertEqual(ag_only.verdict, "WARN")
+        self.assertEqual(ag_only.dimensions["services"].score, 88)
+        self.assertEqual(ipc.recompute_report_from_dict(asdict(ag_only)), ag_only)
+
+        # 同时选 gemini 与 antigravity 时，共享端点 google_oauth 只扣一次分
+        self.assertEqual(both.dimensions["services"].score, 88)
+        both_by_id = {s.id: s for s in both.services}
+        self.assertEqual(both_by_id["gemini"].status, "fail")
+        self.assertEqual(both_by_id["antigravity"].status, "fail")
+        self.assertEqual(ipc.recompute_report_from_dict(asdict(both)), both)
+
+    def test_antigravity_shared_google_oauth_challenge_warns_and_recommends(self) -> None:
+        base = {
+            "schema_version": 2,
+            "ipv4": "203.0.113.20",
+            "country": "US",
+            "ip_type": "isp/residential",
+            "checks": [
+                {"id": "egress_ip", "name": "出口 IP 与地区", "status": "pass", "summary": "US", "layer": "egress"},
+                {"id": "ip_type", "name": "IP 类型", "status": "pass", "summary": "ISP", "layer": "reputation"},
+                {"id": "antigravity_api", "name": "服务: Antigravity API", "status": "pass", "summary": "ok", "latency_ms": 110, "layer": "L1"},
+                {"id": "antigravity_daily", "name": "服务: Antigravity Daily", "status": "pass", "summary": "ok", "latency_ms": 120, "layer": "L1"},
+                {
+                    "id": "google_oauth", "name": "服务: Google OAuth", "status": "warn",
+                    "summary": "Cloudflare 质询", "penalty": 4, "reason_code": "WEB_CHALLENGE",
+                    "latency_ms": 150, "layer": "L2", "client_mode": "curl",
+                },
+            ],
+        }
+        report = ipc.recompute_report_from_dict(base, target_services=("antigravity",))
+        ag_card = next(s for s in report.services if s.id == "antigravity")
+        self.assertEqual(ag_card.status, "warn")
+        self.assertIn("OAuth 需验证", ag_card.detail)
+        self.assertTrue(any("Cloudflare" in rec for rec in report.recommendations))
 
 
 if __name__ == "__main__":

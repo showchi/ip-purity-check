@@ -39,7 +39,6 @@ from .models import (
     ALL_SERVICE_ENDPOINT_IDS,
     ALL_TARGET_SERVICES,
     CAPABILITY_ERROR_CODES,
-    ENDPOINT_TO_SERVICE,
     SCHEMA_VERSION,
     SCORING_VERSION,
     SERVICE_ENDPOINTS_MAP,
@@ -54,6 +53,8 @@ from .models import (
     Report,
     has_endpoint_evidence,
     is_scorable_check,
+    service_auxiliary_endpoints,
+    target_endpoint_ids as resolve_target_endpoint_ids,
 )
 from .policy import assess_services, decide_overall_verdict
 from .scoring import (
@@ -814,7 +815,7 @@ def _normalize_auxiliary_detector(check: CheckResult) -> CheckResult:
     """旧版 Daily 解析失败记录为 unknown。仅修正参与评估的副本，保留原始证据。"""
     if (check.status == "unknown" and check.layer == "detector"
             and check.effective_reason_code == "PROBE_ERROR"
-            and any(check.id == cfg["auxiliary"] for cfg in SERVICE_ENDPOINTS_MAP.values())):
+            and any(check.id == eid for svc_id in ALL_TARGET_SERVICES for eid, _ in service_auxiliary_endpoints(svc_id))):
         return replace(check, status="warn", penalty=4)
     return check
 
@@ -1194,11 +1195,12 @@ def build_recommendations(report: Report) -> List[str]:
     if "COUNTRY_UNVERIFIED_HTTP" in codes:
         recs.append("受限地区信息仅来自明文 HTTP 查询源，建议通过 HTTPS 源或浏览器人工复核。")
     target_ids = {s.id for s in report.services if s.target} if report.services else set(ALL_TARGET_SERVICES)
+    active_endpoints = resolve_target_endpoint_ids(target_ids)
     web_challenges = [
         c for c in report.checks
         if c.effective_reason_code == "WEB_CHALLENGE"
         and c.status in ("warn", "fail")
-        and ENDPOINT_TO_SERVICE.get(c.id) in target_ids
+        and c.id in active_endpoints
     ]
     if any(c.client_mode == "browser-tls" or (c.status == "fail" and c.client_mode != "webkit") for c in web_challenges):
         recs.append("模拟浏览器 TLS 指纹访问 Web 端仍触发 Cloudflare 质询，说明该出口 IP 信誉偏低，建议更换节点。")
@@ -1918,8 +1920,7 @@ def _derive_missing_ipv4_egress_check(
     details: str = "",
 ) -> CheckResult:
     """C01/D03/D04: 实时检测与离线重算共用的缺失 IPv4 出口状态判定逻辑。"""
-    target_set = set(target_services)
-    target_endpoint_ids = {eid for eid, svc in ENDPOINT_TO_SERVICE.items() if svc in target_set}
+    target_endpoint_ids = resolve_target_endpoint_ids(target_services)
     # E02/D04: 在所有推导前统一排除 PROBE_CANCELLED 与 supplemental
     target_checks = [
         c for c in checks

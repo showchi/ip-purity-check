@@ -151,6 +151,36 @@ final class DetailGroupingTests: XCTestCase {
         XCTAssertEqual(groups.collapsedUnscored.map(\.checkId), ["claude_api", "claude_web_safari"])
     }
 
+    func testSharedGoogleOAuthStaysScoredWhenOnlyAntigravityIsTarget() {
+        let services: [ServiceReport] = [
+            ServiceReport(id: "gemini", title: "Gemini", status: "pass", layer: "L1", latencyMs: 120, reasonCodes: [], detail: "120ms", target: false),
+            ServiceReport(id: "antigravity", title: "Antigravity", status: "warn", layer: "L2", latencyMs: 140, reasonCodes: ["WEB_CHALLENGE"], detail: "140ms · OAuth 需验证", target: true),
+        ]
+        let checks: [CheckItem] = [
+            CheckItem(checkId: "google_gemini_api", name: "服务: Google / Gemini API", status: "pass", summary: "120ms", details: "", latencyMs: 120, layer: "L1"),
+            CheckItem(checkId: "google_oauth", name: "服务: Google OAuth", status: "warn", summary: "OAuth 需验证", details: "", penalty: 4, reasonCode: "WEB_CHALLENGE", latencyMs: 150, layer: "L2"),
+            CheckItem(checkId: "antigravity_api", name: "服务: Antigravity API", status: "pass", summary: "140ms", details: "", latencyMs: 140, layer: "L1"),
+            CheckItem(checkId: "antigravity_daily", name: "服务: Antigravity Daily", status: "pass", summary: "160ms", details: "", latencyMs: 160, layer: "L1"),
+        ]
+
+        let groups = ReportDetailGroups.build(from: makeReport(checks: checks, services: services))
+        XCTAssertEqual(groups.servicesAndNetwork.map(\.checkId), ["google_oauth", "antigravity_api", "antigravity_daily"])
+        XCTAssertEqual(groups.collapsedUnscored.map(\.checkId), ["google_gemini_api"])
+
+        // 当 gemini 与 antigravity 均为非目标（含残缺 services 列表）时，google_oauth 移入未计分区
+        let onlyCodexServices: [ServiceReport] = [
+            ServiceReport(id: "codex", title: "Codex", status: "pass", layer: "L2", latencyMs: 100, reasonCodes: [], detail: "100ms", target: true),
+            ServiceReport(id: "gemini", title: "Gemini", status: "pass", layer: "L1", latencyMs: 120, reasonCodes: [], detail: "120ms", target: false),
+        ]
+        let codexChecks: [CheckItem] = [
+            CheckItem(checkId: "openai_api", name: "服务: OpenAI / Codex API", status: "pass", summary: "100ms", details: "", latencyMs: 100, layer: "L2"),
+            CheckItem(checkId: "google_oauth", name: "服务: Google OAuth", status: "warn", summary: "OAuth 需验证", details: "", penalty: 4, reasonCode: "WEB_CHALLENGE", latencyMs: 150, layer: "L2"),
+        ]
+        let codexGroups = ReportDetailGroups.build(from: makeReport(checks: codexChecks, services: onlyCodexServices))
+        XCTAssertEqual(codexGroups.servicesAndNetwork.map(\.checkId), ["openai_api"])
+        XCTAssertEqual(codexGroups.collapsedUnscored.map(\.checkId), ["google_oauth"])
+    }
+
     func testLegacyV1ChecksFallbackByRealCLINames() {
         let checks: [CheckItem] = [
             CheckItem(checkId: nil, name: "出口 IP 与地区", status: "pass", summary: "US", details: ""),

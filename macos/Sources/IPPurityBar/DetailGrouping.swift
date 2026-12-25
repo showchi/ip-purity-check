@@ -106,9 +106,9 @@ struct ReportDetailGroups {
     }
 
     static func build(from report: PurityReport) -> ReportDetailGroups {
-        let nonTargetServiceIds: Set<String> = {
-            guard let svcs = report.services, !svcs.isEmpty else { return [] }
-            return Set(svcs.filter { !$0.target }.map(\.id))
+        let targetServiceIds: Set<String>? = {
+            guard let svcs = report.services, !svcs.isEmpty else { return nil }
+            return Set(svcs.filter(\.target).map(\.id))
         }()
 
         var rep: [CheckItem] = []
@@ -120,8 +120,10 @@ struct ReportDetailGroups {
 
         for item in report.checks {
             let isNonTargetService: Bool = {
-                guard let svcId = CheckClassification.serviceId(for: item) else { return false }
-                return nonTargetServiceIds.contains(svcId)
+                guard let targetServiceIds else { return false }
+                let svcIds = CheckClassification.serviceIds(for: item)
+                guard !svcIds.isEmpty else { return false }
+                return !svcIds.contains { targetServiceIds.contains($0) }
             }()
 
             let isUnscored = item.layer == "supplemental"
@@ -196,16 +198,16 @@ enum CheckClassification {
     private static let primaryAPIIds: Set<String> = [
         "openai_api", "claude_api", "google_gemini_api", "antigravity_api",
     ]
-    private static let endpointToService: [String: String] = [
-        "openai_api": "codex",
-        "openai_web": "codex",
-        "claude_api": "claude",
-        "claude_web": "claude",
-        "claude_web_safari": "claude",
-        "google_gemini_api": "gemini",
-        "google_oauth": "gemini",
-        "antigravity_api": "antigravity",
-        "antigravity_daily": "antigravity",
+    private static let endpointToServices: [String: [String]] = [
+        "openai_api": ["codex"],
+        "openai_web": ["codex"],
+        "claude_api": ["claude"],
+        "claude_web": ["claude"],
+        "claude_web_safari": ["claude"],
+        "google_gemini_api": ["gemini"],
+        "google_oauth": ["gemini", "antigravity"],
+        "antigravity_api": ["antigravity"],
+        "antigravity_daily": ["antigravity"],
     ]
     private static let primaryAPINames: Set<String> = [
         "服务: OpenAI / Codex API",
@@ -235,7 +237,7 @@ enum CheckClassification {
         if let cid = item.checkId, !cid.isEmpty {
             if reputationIds.contains(cid) { return .reputation }
             if consistencyIds.contains(cid) { return .consistency }
-            if endpointToService[cid] != nil { return .services }
+            if endpointToServices[cid] != nil { return .services }
         }
         switch item.layer {
         case "reputation": return .reputation
@@ -262,22 +264,24 @@ enum CheckClassification {
         return primaryAPINames.contains(item.name)
     }
 
-    static func serviceId(for item: CheckItem) -> String? {
-        if let cid = item.checkId, let svc = endpointToService[cid] {
-            return svc
+    static func serviceIds(for item: CheckItem) -> [String] {
+        if let cid = item.checkId, let svcs = endpointToServices[cid] {
+            return svcs
         }
         switch item.name {
         case "服务: OpenAI / Codex API", "服务: ChatGPT Web":
-            return "codex"
+            return ["codex"]
         case "服务: Anthropic / Claude API", "服务: Claude Web",
              "服务: Claude Web (Safari 内核)", "服务: Claude Web (Safari)":
-            return "claude"
-        case "服务: Google / Gemini API", "服务: Google OAuth":
-            return "gemini"
+            return ["claude"]
+        case "服务: Google / Gemini API":
+            return ["gemini"]
+        case "服务: Google OAuth":
+            return ["gemini", "antigravity"]
         case "服务: Antigravity API", "服务: Antigravity Daily":
-            return "antigravity"
+            return ["antigravity"]
         default:
-            return nil
+            return []
         }
     }
 

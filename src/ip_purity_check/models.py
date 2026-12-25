@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 SCHEMA_VERSION = 2
 SCORING_VERSION = "2.0"
@@ -34,22 +34,57 @@ SERVICE_ENDPOINTS_MAP: Dict[str, Dict[str, Any]] = {
         "primary_api": "antigravity_api",
         "auxiliary": "antigravity_daily",
         "aux_label": "Daily",
+        "shared_auxiliaries": (("google_oauth", "OAuth"),),
     },
 }
+
+
+def service_auxiliary_endpoints(svc_id: str) -> Tuple[Tuple[str, str], ...]:
+    """返回某服务关联的全部辅助端点 (endpoint_id, label)，含共享端点。"""
+    cfg = SERVICE_ENDPOINTS_MAP[svc_id]
+    items: List[Tuple[str, str]] = []
+    primary_aux = cfg.get("auxiliary")
+    if primary_aux:
+        items.append((primary_aux, cfg.get("aux_label", "")))
+    for shared in cfg.get("shared_auxiliaries", ()):
+        if shared and shared[0] and all(existing[0] != shared[0] for existing in items):
+            items.append(shared)
+    return tuple(items)
+
 
 TARGET_PRIMARY_API_IDS = frozenset(
     cfg["primary_api"] for cfg in SERVICE_ENDPOINTS_MAP.values()
 )
 
-# 统一端点归属映射（含 macOS Safari 补充证据）
-ENDPOINT_TO_SERVICE: Dict[str, str] = {
-    eid: svc_id
-    for svc_id, cfg in SERVICE_ENDPOINTS_MAP.items()
-    for eid in (cfg["primary_api"], cfg["auxiliary"])
-}
-ENDPOINT_TO_SERVICE["claude_web_safari"] = "claude"
+# 多对多端点归属映射（共享端点如 google_oauth 同时归属 gemini 与 antigravity）
+_ENDPOINT_TO_SERVICES_MUT: Dict[str, List[str]] = {}
+for _svc_id, _cfg in SERVICE_ENDPOINTS_MAP.items():
+    for _eid in (_cfg["primary_api"], *(aeid for aeid, _ in service_auxiliary_endpoints(_svc_id))):
+        _ENDPOINT_TO_SERVICES_MUT.setdefault(_eid, [])
+        if _svc_id not in _ENDPOINT_TO_SERVICES_MUT[_eid]:
+            _ENDPOINT_TO_SERVICES_MUT[_eid].append(_svc_id)
+_ENDPOINT_TO_SERVICES_MUT.setdefault("claude_web_safari", []).append("claude")
 
-ALL_SERVICE_ENDPOINT_IDS = frozenset(ENDPOINT_TO_SERVICE.keys())
+ENDPOINT_TO_SERVICES: Dict[str, Tuple[str, ...]] = {
+    eid: tuple(svcs) for eid, svcs in _ENDPOINT_TO_SERVICES_MUT.items()
+}
+
+# 向后兼容的单值归属映射（共享端点保留首个归属服务）
+ENDPOINT_TO_SERVICE: Dict[str, str] = {
+    eid: svcs[0] for eid, svcs in ENDPOINT_TO_SERVICES.items()
+}
+
+ALL_SERVICE_ENDPOINT_IDS = frozenset(ENDPOINT_TO_SERVICES.keys())
+
+
+def target_endpoint_ids(target_services: Iterable[str]) -> Set[str]:
+    """返回目标服务集合对应的全部端点 ID（含共享端点）。"""
+    target_set = set(target_services)
+    return {
+        eid
+        for eid, svc_ids in ENDPOINT_TO_SERVICES.items()
+        if any(svc_id in target_set for svc_id in svc_ids)
+    }
 _IPV4_REASONS = frozenset((
     "IP_SOURCE_MISMATCH", "IPV4_UNAVAILABLE", "COUNTRY_RESTRICTED",
     "COUNTRY_UNKNOWN", "COUNTRY_UNVERIFIED_HTTP", "COUNTRY_UNLISTED",
