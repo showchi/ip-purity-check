@@ -14,21 +14,30 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Run Python unit tests
         run: python3 -m unittest discover -s tests -v
 
-      - name: Derive version from tag
+      - name: Run macOS Swift unit tests
+        working-directory: macos
+        run: swift test
+
+      - name: Derive and verify version from tag
         id: version
         run: |
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
+          PKG_VER=$(python3 -c 'import sys; sys.path.insert(0, "src"); import ip_purity_check; print(ip_purity_check.__version__)')
+          if [ "$PKG_VER" != "$VER" ]; then
+            echo "::error::Tag version (${VER}) does not match ip_purity_check.__version__ (${PKG_VER})"
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "ver=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -126,7 +135,20 @@ jobs:
           EOF
           )
 
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release ${TAG} already exists. CI is the single release publisher — do not run 'gh release create' locally; delete the existing release if you want CI to republish it."
+            exit 1
+          fi
+
           gh release create "$TAG" "$DMG" \
             --title "$TAG" \
             --notes "$NOTES" \
             --generate-notes
+
+          {
+            echo "### Release \`${TAG}\` Artifacts"
+            echo ""
+            echo "- **DMG**: \`IPPurityBar-${VER}.dmg\`"
+            echo "- **DMG SHA-256**: \`${SHA}\`"
+            echo "- **Source tarball URL**: \`https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz\`"
+          } >> "$GITHUB_STEP_SUMMARY"

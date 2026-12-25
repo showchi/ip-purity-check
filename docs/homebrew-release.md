@@ -69,9 +69,12 @@ ip-purity-check --help
 
 ---
 
-## 五、后续版本发布 checklist
+## 五、后续版本发布 checklist（CI 为唯一 Release 发布源）
 
-1. 更新 `src/ip_purity_check/__init__.py` 与 `pyproject.toml` 中的版本号（如 `0.2.0`）。
-2. 跑通单元测试：`python3 -m unittest discover -s tests -v`。
-3. 提交、打 tag（`git tag v0.2.0 && git push origin v0.2.0`）。
-4. 计算新 tarball 的 `sha256`，更新 `homebrew-tap` 中的 `Formula/ip-purity-check.rb`。
+1. 更新 `src/ip_purity_check/__init__.py`、`pyproject.toml` 与 `macos/build_app.sh` 中的版本号（如 `0.2.6`）。
+2. 本地跑通测试：
+   - Python：`python3 -m unittest discover -s tests -v`
+   - macOS：`swift test --package-path macos`
+3. 提交、打 tag 并推送（`git tag v0.2.6 && git push origin main v0.2.6`）。**不要在本地手动执行 `gh release create`**，避免与 GitHub Actions 冲突或导致 DMG SHA-256 不一致。
+4. 等待 GitHub Actions `Release` workflow 自动完成测试、打包签名 DMG 并创建 GitHub Release，从 workflow Summary 或 Release Notes 获取 `IPPurityBar-<ver>.dmg` 的 `sha256`。
+5. 计算源码 tarball 的 `sha256`，并同步更新本仓库 `Formula/ip-purity-check.rb` 与 `homebrew-tap` 中的 `Formula/ip-purity-check.rb`、`Casks/ip-purity-bar.rb`。
