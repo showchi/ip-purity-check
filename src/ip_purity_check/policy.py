@@ -23,20 +23,22 @@ from .models import (
 )
 
 
-def _warning_hint(check: CheckResult, label: str) -> str:
+def _warning_hint(check: CheckResult, label: str) -> Tuple[str, str]:
     reason = check.effective_reason_code
+    scope = label.lower()
     if reason in ("WEB_CHALLENGE", "API_CHALLENGE"):
-        return f"{label} 需验证"
+        return f"{label} 需验证", f"{scope}:challenge"
     if reason == "PROBE_ERROR" and check.layer == "detector":
-        return f"{label} 检测异常"
-    hint = {
-        "SERVICE_RATE_LIMITED": "限流",
-        "SERVICE_UNAVAILABLE": "服务异常",
-        "SLOW_RESPONSE": "响应偏慢",
-        "PROXY_AUTH_REQUIRED": "代理需要认证",
-        "NETWORK_OFFLINE": "本地网络离线",
-    }.get(reason, "异常")
-    return f"{label} {hint}"
+        return f"{label} 检测异常", f"{scope}:probe_error"
+    hint_map = {
+        "SERVICE_RATE_LIMITED": ("限流", "rate_limited"),
+        "SERVICE_UNAVAILABLE": ("服务异常", "service_unavailable"),
+        "SLOW_RESPONSE": ("响应偏慢", "slow"),
+        "PROXY_AUTH_REQUIRED": ("代理需要认证", "proxy_auth"),
+        "NETWORK_OFFLINE": ("本地网络离线", "offline"),
+    }
+    zh_hint, code_hint = hint_map.get(reason, ("异常", "warning"))
+    return f"{label} {zh_hint}", f"{scope}:{code_hint}"
 
 
 def assess_services(
@@ -58,7 +60,8 @@ def assess_services(
         if not api or not is_scorable_check(api) or api.status == "skip":
             assessments.append(ServiceAssessment(
                 id=svc_id, title=cfg["title"], status="skip", layer="L1",
-                latency_ms=latency, reason_codes=[], detail="未检测", target=is_target,
+                latency_ms=latency, reason_codes=[], detail="未检测",
+                detail_codes=["not_checked"], target=is_target,
             ))
             continue
 
@@ -98,60 +101,87 @@ def assess_services(
         )
 
         if api.status == "unknown":
-            status, layer, detail = "unknown", api.layer or "L1", "未知"
+            status, layer, detail, detail_codes = "unknown", api.layer or "L1", "未知", ["unknown"]
         elif api.status == "fail":
             # L02/I07: 保留原始故障层级，统一复用 TRANSPORT_FAIL_CODES 区分网络异常与访问限制
             layer = api.layer or "L2"
             if api.effective_reason_code in TRANSPORT_FAIL_CODES:
-                status, detail = "fail", "网络异常"
+                status, detail, detail_codes = "fail", "网络异常", ["network_error"]
             else:
-                status, detail = "fail", "API 受阻"
+                status, detail, detail_codes = "fail", "API 受阻", ["api:blocked"]
         elif failed_aux is not None:
             aux_chk, aux_label = failed_aux
+            aux_scope = aux_label.lower()
             layer = aux_chk.layer or "L2"
             if aux_chk.effective_reason_code in TRANSPORT_FAIL_CODES:
-                status, detail = "fail", f"{aux_label} 网络异常"
+                status, detail, detail_codes = "fail", f"{aux_label} 网络异常", [f"{aux_scope}:network_error"]
             else:
-                status, detail = "fail", f"{aux_label} 受阻"
+                status, detail, detail_codes = "fail", f"{aux_label} 受阻", [f"{aux_scope}:blocked"]
         elif proxy_auth:
-            status, layer, detail = "warn", "L1", "代理需要认证"
+            status, layer, detail, detail_codes = "warn", "L1", "代理需要认证", ["proxy_auth"]
         elif proxy_auth_aux is not None:
             _, aux_label = proxy_auth_aux
-            status, layer, detail = "warn", "L1", f"{aux_label} 代理需要认证"
+            status, layer, detail, detail_codes = "warn", "L1", f"{aux_label} 代理需要认证", [f"{aux_label.lower()}:proxy_auth"]
         elif unknown_aux is not None:
             aux_chk, _ = unknown_aux
-            status, layer, detail = "unknown", aux_chk.layer or "L1", "未知"
+            status, layer, detail, detail_codes = "unknown", aux_chk.layer or "L1", "未知", ["unknown"]
         elif ordered_warn_auxs and api.status == "warn":
             # X04: 主 API 与辅助端点同时告警时，优先展示主导告警并保留次要提示
             lead_aux, _ = ordered_warn_auxs[0]
             api_severe = api.effective_reason_code not in ("", "SLOW_RESPONSE")
             aux_severe = lead_aux.effective_reason_code not in ("", "SLOW_RESPONSE")
-            api_hint = _warning_hint(api, "API")
-            aux_hints = [_warning_hint(a, lbl) for a, lbl in ordered_warn_auxs]
+            api_hint, api_code = _warning_hint(api, "API")
+            aux_pairs = [_warning_hint(a, lbl) for a, lbl in ordered_warn_auxs]
+            aux_hints = [p[0] for p in aux_pairs]
+            aux_codes = [p[1] for p in aux_pairs]
             status = "warn"
             if api_severe or not aux_severe:
                 layer = api.layer or "L2"
                 detail = " · ".join([api_hint, *aux_hints])
+                detail_codes = [api_code, *aux_codes]
             else:
                 layer = lead_aux.layer or "L2"
                 detail = " · ".join([*aux_hints, api_hint])
+                detail_codes = [*aux_codes, api_code]
         elif ordered_warn_auxs:
             lead_aux, _ = ordered_warn_auxs[0]
             status, layer = "warn", lead_aux.layer or "L2"
-            hint = " · ".join(_warning_hint(a, lbl) for a, lbl in ordered_warn_auxs)
-            detail = f"{latency}ms · {hint}" if latency is not None else hint
+            aux_pairs = [_warning_hint(a, lbl) for a, lbl in ordered_warn_auxs]
+            hint = " · ".join(p[0] for p in aux_pairs)
+            codes = [p[1] for p in aux_pairs]
+            if latency is not None:
+                detail = f"{latency}ms · {hint}"
+                detail_codes = ["latency", *codes]
+            else:
+                detail = hint
+                detail_codes = codes
         elif api.status == "warn":
             status, layer = "warn", api.layer or "L1"
-            hint = _warning_hint(api, "API")
-            detail = f"{latency}ms · {hint}" if latency is not None else hint
+            hint, code = _warning_hint(api, "API")
+            if latency is not None:
+                detail = f"{latency}ms · {hint}"
+                detail_codes = ["latency", code]
+            else:
+                detail = hint
+                detail_codes = [code]
         elif api.status == "pass":
             status, layer = "pass", "L1"
             if svc_id == "antigravity":
-                detail = f"{latency}ms · 网关可达" if latency is not None else "网关可达"
+                if latency is not None:
+                    detail = f"{latency}ms · 网关可达"
+                    detail_codes = ["latency", "gateway_ok"]
+                else:
+                    detail = "网关可达"
+                    detail_codes = ["gateway_ok"]
             else:
-                detail = f"{latency}ms" if latency is not None else "正常"
+                if latency is not None:
+                    detail = f"{latency}ms"
+                    detail_codes = ["latency"]
+                else:
+                    detail = "正常"
+                    detail_codes = ["ok"]
         else:
-            status, layer, detail = "unknown", "L1", "未知"
+            status, layer, detail, detail_codes = "unknown", "L1", "未知", ["unknown"]
 
         # D06/D08: 合并独立补充证据（排除 PROBE_CANCELLED 与不同路径的 supplemental 观测，保留原始层级）
         if is_scorable_check(safari):
@@ -159,15 +189,21 @@ def assess_services(
                 status = "fail"
                 layer = safari.layer or "L2"
                 if safari.effective_reason_code in TRANSPORT_FAIL_CODES:
-                    detail = "Safari 网络异常"
+                    detail, detail_codes = "Safari 网络异常", ["safari:network_error"]
                 else:
-                    detail = "Safari 受阻"
+                    detail, detail_codes = "Safari 受阻", ["safari:blocked"]
             elif safari.status == "warn" and status == "pass":
                 status, layer = "warn", (safari.layer or "L2")
-                hint = _warning_hint(safari, "Safari")
-                detail = f"{latency}ms · {hint}" if latency is not None else hint
+                hint, code = _warning_hint(safari, "Safari")
+                if latency is not None:
+                    detail = f"{latency}ms · {hint}"
+                    detail_codes = ["latency", code]
+                else:
+                    detail = hint
+                    detail_codes = [code]
         if proxy_auth and status == "fail":
             detail += " · API 代理需要认证"
+            detail_codes = [*detail_codes, "api:proxy_auth"]
         assessments.append(ServiceAssessment(
             id=svc_id,
             title=cfg["title"],
@@ -176,6 +212,7 @@ def assess_services(
             latency_ms=latency,
             reason_codes=reasons,
             detail=detail,
+            detail_codes=detail_codes,
             target=is_target,
         ))
 

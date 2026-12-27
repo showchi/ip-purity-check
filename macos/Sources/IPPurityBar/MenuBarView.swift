@@ -260,7 +260,7 @@ struct MenuBarView: View {
                         .font(.headline)
                         .lineLimit(1)
                     if let report = service.report {
-                        Text(report.verdict)
+                        Text(l.verdictLabel(report.verdict))
                             .font(.caption2.bold())
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -540,9 +540,9 @@ struct MenuBarView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             if let activeDim = detailMode.activeDimension {
-                focusedDimensionSection(activeDim, groups: groups, dims: dims)
+                focusedDimensionSection(activeDim, groups: groups, dims: dims, report: report)
             } else {
-                allGroupedSections(groups: groups, dims: dims)
+                allGroupedSections(groups: groups, dims: dims, report: report)
             }
         }
         .padding(.horizontal, 4)
@@ -550,12 +550,17 @@ struct MenuBarView: View {
     }
 
     @ViewBuilder
-    private func allGroupedSections(groups: ReportDetailGroups, dims: [String: DimensionScore]) -> some View {
+    private func allGroupedSections(
+        groups: ReportDetailGroups,
+        dims: [String: DimensionScore],
+        report: PurityReport
+    ) -> some View {
         if !groups.reputation.isEmpty {
             checkGroupSection(
                 title: l.groupReputationTitle,
                 scoreBadges: [dimensionScoreChip(label: nil, score: dims[DetailDimension.reputation.rawValue])],
-                checks: groups.reputation
+                checks: groups.reputation,
+                report: report
             )
         }
         if !groups.servicesAndNetwork.isEmpty {
@@ -565,19 +570,22 @@ struct MenuBarView: View {
                     dimensionScoreChip(label: l.dimSvc, score: dims[DetailDimension.services.rawValue]),
                     dimensionScoreChip(label: l.dimNet, score: dims[DetailDimension.network.rawValue]),
                 ],
-                checks: groups.servicesAndNetwork
+                checks: groups.servicesAndNetwork,
+                report: report
             )
         }
         if !groups.consistency.isEmpty {
             checkGroupSection(
                 title: l.groupConsistencyTitle,
                 scoreBadges: [dimensionScoreChip(label: nil, score: dims[DetailDimension.consistency.rawValue])],
-                checks: groups.consistency
+                checks: groups.consistency,
+                report: report
             )
         }
         unscoredFooterSection(
             notableAlerts: groups.notableSupplementalAlerts,
-            collapsedItems: groups.collapsedUnscored
+            collapsedItems: groups.collapsedUnscored,
+            report: report
         )
     }
 
@@ -585,7 +593,8 @@ struct MenuBarView: View {
     private func focusedDimensionSection(
         _ dim: DetailDimension,
         groups: ReportDetailGroups,
-        dims: [String: DimensionScore]
+        dims: [String: DimensionScore],
+        report: PurityReport
     ) -> some View {
         let slice = groups.slice(for: dim)
         let subtitle: String? = {
@@ -611,24 +620,26 @@ struct MenuBarView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 2)
             } else {
-                checkRows(slice.scored, showPenalty: dim != .network)
+                checkRows(slice.scored, report: report, showPenalty: dim != .network)
             }
         }
 
         unscoredFooterSection(
             notableAlerts: slice.notableAlerts,
-            collapsedItems: slice.collapsedUnscored
+            collapsedItems: slice.collapsedUnscored,
+            report: report
         )
     }
 
     private func checkGroupSection(
         title: String,
         scoreBadges: [(String, Color)],
-        checks: [CheckItem]
+        checks: [CheckItem],
+        report: PurityReport
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             groupHeader(title: title, subtitle: nil, scoreBadges: scoreBadges)
-            checkRows(checks)
+            checkRows(checks, report: report)
         }
     }
 
@@ -668,13 +679,17 @@ struct MenuBarView: View {
     }
 
     @ViewBuilder
-    private func unscoredFooterSection(notableAlerts: [CheckItem], collapsedItems: [CheckItem]) -> some View {
+    private func unscoredFooterSection(
+        notableAlerts: [CheckItem],
+        collapsedItems: [CheckItem],
+        report: PurityReport
+    ) -> some View {
         if !notableAlerts.isEmpty {
             Divider()
             Text(l.supplementalTitle)
                 .font(.caption2.bold())
                 .foregroundStyle(.secondary)
-            checkRows(notableAlerts, showPenalty: false)
+            checkRows(notableAlerts, report: report, showPenalty: false)
         }
         if !collapsedItems.isEmpty {
             Divider()
@@ -697,12 +712,12 @@ struct MenuBarView: View {
             .buttonStyle(.plain)
 
             if showUnscored {
-                checkRows(collapsedItems, showPenalty: false)
+                checkRows(collapsedItems, report: report, showPenalty: false)
             }
         }
     }
 
-    private func checkRows(_ checks: [CheckItem], showPenalty: Bool = true) -> some View {
+    private func checkRows(_ checks: [CheckItem], report: PurityReport, showPenalty: Bool = true) -> some View {
         ForEach(checks) { item in
             HStack(alignment: .top, spacing: 8) {
                 Circle()
@@ -711,7 +726,7 @@ struct MenuBarView: View {
                     .padding(.top, 4)
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 4) {
-                        Text(item.name)
+                        Text(CheckLocalization.localizedName(for: item, l10n: l))
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                         Spacer(minLength: 4)
@@ -721,7 +736,7 @@ struct MenuBarView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Text(item.summary)
+                    Text(CheckLocalization.localizedSummary(for: item, in: report, l10n: l))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

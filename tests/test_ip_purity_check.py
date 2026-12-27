@@ -3168,6 +3168,198 @@ class TestAuditRound24Regressions(unittest.TestCase):
         self.assertIn("v6.ipinfo.io", calls[0][0])
         self.assertIn("api6.ipify.org", calls[1][0])
 
+    def test_structured_meta_and_service_detail_codes(self) -> None:
+        from ip_purity_check.models import CheckResult
+        from ip_purity_check.policy import assess_services
+
+        # 1. Service probes emit structured http_status / region_denied / error meta
+        probe_api = {"id": "openai_api", "name": "OpenAI / Codex API", "url": "https://api.openai.com/v1/models", "kind": "api"}
+        r_401 = ipc.evaluate_service_probe(probe_api, ipc.HttpResponse(ok=True, status=401, latency_ms=220))
+        self.assertEqual(r_401.meta, {"http_status": 401})
+
+        r_denied = ipc.evaluate_service_probe(
+            probe_api,
+            ipc.HttpResponse(ok=True, status=403, body='{"error":{"code":"unsupported_country"}}', latency_ms=190),
+        )
+        self.assertEqual(r_denied.meta, {"http_status": 403, "region_denied": True})
+
+        r_timeout = ipc.evaluate_service_probe(
+            probe_api,
+            ipc.HttpResponse(ok=False, status=0, error="Connection timed out", error_type="CONNECT_TIMEOUT", latency_ms=5000),
+        )
+        self.assertEqual(r_timeout.meta, {"error": "Connection timed out"})
+
+        # 2. IPv6 emits structured ipv6_state
+        self.assertEqual(ipc.evaluate_ipv6_leak("US", "", "").meta, {"ipv6_state": "no_ipv6"})
+        self.assertEqual(ipc.evaluate_ipv6_leak("US", "2001:db8::1", "US").meta, {"ipv6_state": "match"})
+        self.assertEqual(ipc.evaluate_ipv6_leak("US", "2001:db8::1", "CN").meta, {"ipv6_state": "mismatch"})
+        self.assertEqual(ipc.evaluate_ipv6_leak("US", "2001:db8::1", "").meta, {"ipv6_state": "unverified_no_country"})
+        self.assertEqual(
+            ipc.evaluate_ipv6_leak("US", "", "", ipv6_status="unverified").meta,
+            {"ipv6_state": "unverified_probe"},
+        )
+
+        # 3. Reputation checks emit structured score/reports/risk/flags/unconfigured meta
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ipc.check_abuseipdb("1.1.1.1", "", True, 5.0).meta, {"unconfigured": True})
+            self.assertEqual(ipc.check_scamalytics("1.1.1.1", "", True, 5.0).meta, {"unconfigured": True})
+            self.assertEqual(ipc.check_ipqs("1.1.1.1", "", True, 5.0).meta, {"unconfigured": True})
+
+        with patch.dict(os.environ, {
+            "ABUSEIPDB_API_KEY": "k1",
+            "SCAMALYTICS_API_URL": "https://api.scamalytics.com/test",
+            "SCAMALYTICS_API_KEY": "k2",
+            "IPQS_API_KEY": "k3",
+        }, clear=True):
+            with patch("ip_purity_check.cli.http_get") as mock_get:
+                mock_get.return_value = ipc.HttpResponse(
+                    ok=True, status=200,
+                    body=json.dumps({"data": {"abuseConfidenceScore": 5, "totalReports": 2}}),
+                )
+                self.assertEqual(ipc.check_abuseipdb("1.1.1.1", "", True, 5.0).meta, {"score": 5, "reports": 2})
+
+                mock_get.return_value = ipc.HttpResponse(
+                    ok=True, status=200,
+                    body=json.dumps({"status": "ok", "score": 12, "risk": "low"}),
+                )
+                self.assertEqual(ipc.check_scamalytics("1.1.1.1", "", True, 5.0).meta, {"score": 12, "risk": "low"})
+
+                mock_get.return_value = ipc.HttpResponse(
+                    ok=True, status=200,
+                    body=json.dumps({"success": True, "fraud_score": 72, "proxy": True, "vpn": False}),
+                )
+                self.assertEqual(ipc.check_ipqs("1.1.1.1", "", True, 5.0).meta, {"score": 72, "flags": ["proxy"]})
+
+                mock_get.return_value = ipc.HttpResponse(
+                    ok=True, status=200,
+                    body=json.dumps({"success": False, "message": "Insufficient credits"}),
+                )
+                self.assertEqual(ipc.check_ipqs("1.1.1.1", "", True, 5.0).meta, {"api_message": "Insufficient credits"})
+
+        # 4. assess_services emits structured detail_codes aligned with detail
+        checks_by_id = {
+            "openai_api": CheckResult("Codex API", "warn", "", id="openai_api", reason_code="SERVICE_RATE_LIMITED", latency_ms=200, layer="L2"),
+            "openai_web": CheckResult("ChatGPT Web", "warn", "", id="openai_web", reason_code="WEB_CHALLENGE", latency_ms=300, layer="L2"),
+            "claude_api": CheckResult("Claude API", "pass", "", id="claude_api", latency_ms=150, layer="L1"),
+            "claude_web": CheckResult("Claude Web", "pass", "", id="claude_web", latency_ms=250, layer="L1"),
+            "claude_web_safari": CheckResult("Safari", "warn", "", id="claude_web_safari", reason_code="WEB_CHALLENGE", layer="L2"),
+            "google_gemini_api": CheckResult("Gemini API", "pass", "", id="google_gemini_api", latency_ms=180, layer="L1"),
+            "google_oauth": CheckResult("Google OAuth", "pass", "", id="google_oauth", latency_ms=210, layer="L1"),
+            "antigravity_api": CheckResult("AGY API", "pass", "", id="antigravity_api", latency_ms=240, layer="L1"),
+            "antigravity_daily": CheckResult("AGY Daily", "pass", "", id="antigravity_daily", latency_ms=260, layer="L1"),
+        }
+        svcs = {s.id: s for s in assess_services(checks_by_id)}
+        self.assertEqual(svcs["codex"].detail_codes, ["api:rate_limited", "web:challenge"])
+        self.assertEqual(svcs["claude"].detail_codes, ["latency", "safari:challenge"])
+        self.assertEqual(svcs["gemini"].detail_codes, ["latency"])
+        self.assertEqual(svcs["antigravity"].detail_codes, ["latency", "gateway_ok"])
+
+    def test_recompute_preserves_and_validates_check_meta(self) -> None:
+        payload = {
+            "schema_version": 2,
+            "ipv4": "192.0.2.10",
+            "country": "US",
+            "city": "Los Angeles",
+            "ip_type": "hosting",
+            "checks": [
+                {
+                    "id": "egress_ip", "name": "出口 IP 与地区", "status": "pass",
+                    "summary": "192.0.2.10 (US Los Angeles) — 主流支持地区", "layer": "egress",
+                    "meta": {"egress_state": "preferred"},
+                },
+                {
+                    "id": "abuseipdb", "name": "AbuseIPDB 滥用库", "status": "pass",
+                    "summary": "干净 (置信分 0, 举报 0 次)", "layer": "reputation",
+                    "meta": {"score": 0, "reports": 0},
+                },
+                {
+                    "id": "openai_api", "name": "服务: OpenAI / Codex API", "status": "pass",
+                    "summary": "可达 (HTTP 401，未带 Key 属正常, 210ms)", "latency_ms": 210, "layer": "L1",
+                    "meta": {"http_status": 401},
+                },
+                {
+                    "id": "claude_web_safari", "name": "服务: Claude Web (Safari 内核)", "status": "pass",
+                    "summary": "可达，无验证阻断 (320ms) [Safari 内核]", "latency_ms": 320, "layer": "L2",
+                    "reason_code": "WEB_OK", "client_mode": "webkit",
+                    "meta": {"http_status": 200, "safari_state": "ok"},
+                },
+            ],
+        }
+        recomputed = ipc.recompute_report_from_dict(payload, target_services=("codex",))
+        by_id = {c.id: c for c in recomputed.checks}
+        self.assertEqual(by_id["egress_ip"].meta, {"egress_state": "preferred"})
+        self.assertEqual(by_id["abuseipdb"].meta, {"score": 0, "reports": 0})
+        self.assertEqual(by_id["openai_api"].meta, {"http_status": 401})
+        self.assertEqual(by_id["claude_web_safari"].meta, {"http_status": 200, "safari_state": "ok"})
+
+        # Invalid meta types must be rejected
+        bad_payload = json.loads(json.dumps(payload))
+        bad_payload["checks"][1]["meta"] = {"score": True}
+        with self.assertRaises(ValueError):
+            ipc.parse_recompute_input(bad_payload)
+
+        bad_payload2 = json.loads(json.dumps(payload))
+        bad_payload2["checks"][1]["meta"] = "not-a-dict"
+        with self.assertRaises(ValueError):
+            ipc.parse_recompute_input(bad_payload2)
+
+        # Stale/contradictory egress_state & ipv6_state meta must be reconciled on recompute
+        stale_payload = {
+            "schema_version": 2,
+            "ipv4": "192.0.2.10",
+            "country": "US",
+            "city": "Los Angeles",
+            "ipv6": "",
+            "ip_type": "hosting",
+            "checks": [
+                {
+                    "id": "egress_ip", "name": "出口 IP 与地区", "status": "pass",
+                    "summary": "192.0.2.10 (US Los Angeles) — 主流支持地区", "layer": "egress",
+                    "meta": {"egress_state": "restricted"},
+                },
+                {
+                    "id": "ipv6_leak", "name": "IPv6 泄漏检测", "status": "pass",
+                    "summary": "未检测到 IPv6 出口", "layer": "egress",
+                    "meta": {"ipv6_state": "match"},
+                },
+                {
+                    "id": "openai_api", "name": "服务: OpenAI / Codex API", "status": "pass",
+                    "summary": "可达 (HTTP 401, 210ms)", "latency_ms": 210, "layer": "L1",
+                    "meta": {"http_status": 401},
+                },
+            ],
+        }
+        reconciled = ipc.recompute_report_from_dict(stale_payload, target_services=("codex",))
+        rec_by_id = {c.id: c for c in reconciled.checks}
+        self.assertEqual(rec_by_id["egress_ip"].meta, {"egress_state": "preferred"})
+        self.assertEqual(rec_by_id["ipv6_leak"].meta, {"ipv6_state": "no_ipv6"})
+
+        stale_payload["reason_codes"] = ["IP_SOURCE_MISMATCH"]
+        stale_payload["checks"][1]["status"] = "unknown"
+        stale_payload["checks"][1]["meta"] = {"ipv6_state": "unverified_no_country"}
+        reconciled_conflict = ipc.recompute_report_from_dict(stale_payload, target_services=("codex",))
+        rec_conflict_by_id = {c.id: c for c in reconciled_conflict.checks}
+        self.assertEqual(rec_conflict_by_id["egress_ip"].meta, {"egress_state": "preferred_conflict"})
+        self.assertEqual(rec_conflict_by_id["ipv6_leak"].meta, {"ipv6_state": "unverified_probe"})
+
+        stale_payload["checks"][1]["status"] = "warn"
+        stale_payload["checks"][1]["reason_code"] = "IPV6_UNVERIFIED"
+        stale_payload["checks"][1]["meta"] = {"ipv6_state": "mismatch"}
+        rec_warn = ipc.recompute_report_from_dict(stale_payload, target_services=("codex",))
+        self.assertEqual({c.id: c for c in rec_warn.checks}["ipv6_leak"].meta, {"ipv6_state": "unverified_probe"})
+
+        stale_payload["checks"][1]["status"] = "warn"
+        stale_payload["checks"][1]["reason_code"] = ""
+        stale_payload["checks"][1]["meta"] = {"ipv6_state": "unverified_missing_ipv6"}
+        rec_warn_stale = ipc.recompute_report_from_dict(stale_payload, target_services=("codex",))
+        self.assertEqual({c.id: c for c in rec_warn_stale.checks}["ipv6_leak"].meta, {"ipv6_state": "unverified_probe"})
+
+        stale_payload["checks"][1]["status"] = "skip"
+        stale_payload["checks"][1]["reason_code"] = ""
+        stale_payload["checks"][1]["meta"] = {"ipv6_state": "match"}
+        rec_skip = ipc.recompute_report_from_dict(stale_payload, target_services=("codex",))
+        self.assertIsNone({c.id: c for c in rec_skip.checks}["ipv6_leak"].meta)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,9 @@ struct ClaudeWebProbeResult {
     let penalty: Int
     let reasonCode: String
     let layer: String
+    let httpStatus: Int?
+    let latencyMs: Int?
+    let safariState: String?
 
     init(
         status: String,
@@ -16,7 +19,10 @@ struct ClaudeWebProbeResult {
         details: String,
         penalty: Int,
         reasonCode: String = "",
-        layer: String = "L2"
+        layer: String = "L2",
+        httpStatus: Int? = nil,
+        latencyMs: Int? = nil,
+        safariState: String? = nil
     ) {
         self.status = status
         self.summary = summary
@@ -24,6 +30,9 @@ struct ClaudeWebProbeResult {
         self.penalty = penalty
         self.reasonCode = reasonCode
         self.layer = layer
+        self.httpStatus = httpStatus
+        self.latencyMs = latencyMs
+        self.safariState = safariState
     }
 }
 
@@ -51,7 +60,8 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
             }
             return ClaudeWebProbeResult(status: "fail", summary: "连接超时 (\(ms)ms) [Safari 内核]",
                                         details: "WKWebView 在指定时间内未收到主文档响应",
-                                        penalty: 6, reasonCode: "WEB_TIMEOUT", layer: "L1")
+                                        penalty: 6, reasonCode: "WEB_TIMEOUT", layer: "L1",
+                                        latencyMs: ms, safariState: "timeout")
         }
     }
 
@@ -96,7 +106,8 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
                         details: "",
                         penalty: 0,
                         reasonCode: "PROBE_ERROR",
-                        layer: "detector"
+                        layer: "detector",
+                        safariState: "invalid_url"
                     ))
                     return
                 }
@@ -116,7 +127,9 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
                     details: "主检测提前结束，已取消 WKWebView 探测",
                     penalty: 0,
                     reasonCode: "PROBE_CANCELLED",
-                    layer: "detector"
+                    layer: "detector",
+                    latencyMs: ms,
+                    safariState: "cancelled"
                 ))
             }
         }
@@ -210,7 +223,9 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
             details: error.localizedDescription,
             penalty: classified.penalty,
             reasonCode: classified.reasonCode,
-            layer: classified.layer
+            layer: classified.layer,
+            latencyMs: ms,
+            safariState: "load_failed"
         ))
     }
 
@@ -229,7 +244,9 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
             details: error.localizedDescription,
             penalty: classified.penalty,
             reasonCode: classified.reasonCode,
-            layer: classified.layer
+            layer: classified.layer,
+            latencyMs: ms,
+            safariState: "connect_failed"
         ))
     }
 
@@ -313,22 +330,23 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
         let looksLikeJSON = contentType.contains("json") || trimmedText.hasPrefix("{") || trimmedText.hasPrefix("[")
 
         func result(_ status: String, _ reason: String, _ penalty: Int,
-                    _ message: String, _ layer: String = "L2") -> ClaudeWebProbeResult {
+                    _ message: String, _ safariState: String, _ layer: String = "L2") -> ClaudeWebProbeResult {
             ClaudeWebProbeResult(status: status, summary: "\(message) (\(ms)ms) [Safari 内核]",
                                  details: code.map { "HTTP \($0)" } ?? "未收到主文档 HTTP 响应",
-                                 penalty: penalty, reasonCode: reason, layer: layer)
+                                 penalty: penalty, reasonCode: reason, layer: layer,
+                                 httpStatus: code, latencyMs: ms, safariState: safariState)
         }
         if code == 407 {
-            return result("warn", "PROXY_AUTH_REQUIRED", 6, "代理需要认证", "L1")
+            return result("warn", "PROXY_AUTH_REQUIRED", 6, "代理需要认证", "proxy_auth", "L1")
         }
         guard let code, let host = response?.url?.host?.lowercased(),
               host == "claude.ai" || host.hasSuffix(".claude.ai") else {
-            return result("warn", "PROBE_ERROR", 0, "无法确认主文档来自 Claude", "detector")
+            return result("warn", "PROBE_ERROR", 0, "无法确认主文档来自 Claude", "unverified_host", "detector")
         }
         // 明确响应头优先：即使 JSON 截断，cf-mitigated: challenge 仍应判定为 WEB_CHALLENGE
         let challengeHeader = (response?.value(forHTTPHeaderField: "cf-mitigated")?.lowercased().contains("challenge")) == true
         if challengeHeader {
-            return result("warn", "WEB_CHALLENGE", 8, "触发人机验证")
+            return result("warn", "WEB_CHALLENGE", 8, "触发人机验证", "challenge")
         }
         // X02: 主文档为 JSON 时先做结构化地区拒绝识别，排除示例/翻译表，截断或非法 JSON 不返回 WEB_OK
         var jsonParsed = false
@@ -337,10 +355,10 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
                let obj = try? JSONSerialization.jsonObject(with: data) {
                 jsonParsed = true
                 if Self.jsonHasRegionDenial(obj) {
-                    return result("fail", "WEB_ACCESS_DENIED", 12, "被地区或策略拦截")
+                    return result("fail", "WEB_ACCESS_DENIED", 12, "被地区或策略拦截", "region_denied")
                 }
             } else if code != 403 && code != 451 {
-                return result("warn", "PROBE_ERROR", 0, "JSON 响应不完整或无法解析", "detector")
+                return result("warn", "PROBE_ERROR", 0, "JSON 响应不完整或无法解析", "json_invalid", "detector")
             }
         }
         let challengePage = !looksLikeJSON && [200, 403, 503].contains(code) && (
@@ -351,28 +369,28 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
                 .contains(where: { content.contains($0) }))
         )
         if challengePage {
-            return result("warn", "WEB_CHALLENGE", 8, "触发人机验证")
+            return result("warn", "WEB_CHALLENGE", 8, "触发人机验证", "challenge")
         }
-        if code == 429 { return result("warn", "SERVICE_RATE_LIMITED", 4, "服务限流") }
+        if code == 429 { return result("warn", "SERVICE_RATE_LIMITED", 4, "服务限流", "rate_limited") }
         if (500...599).contains(code) {
-            return result("warn", "SERVICE_UNAVAILABLE", 4, "服务暂不可用")
+            return result("warn", "SERVICE_UNAVAILABLE", 4, "服务暂不可用", "service_unavailable")
         }
         if code == 403 || code == 451 ||
             (!jsonParsed && ["app unavailable", "not available in your country", "access denied", "error 1020"]
                 .contains(where: { content.contains($0) })) {
-            return result("fail", "WEB_ACCESS_DENIED", 12, "被地区或策略拦截")
+            return result("fail", "WEB_ACCESS_DENIED", 12, "被地区或策略拦截", "region_denied")
         }
         guard !trimmedText.isEmpty else {
-            return result("warn", "PROBE_ERROR", 0, "未能确认目标页面状态", "detector")
+            return result("warn", "PROBE_ERROR", 0, "未能确认目标页面状态", "empty_page", "detector")
         }
         guard code == 200 else {
-            return result("warn", "PROBE_ERROR", 4, "主文档状态异常")
+            return result("warn", "PROBE_ERROR", 4, "主文档状态异常", "unexpected_status")
         }
         // X08: 正常访问但导航耗时达到 V2.0 Web 慢响应阈值 (3000ms) -> SLOW_RESPONSE
         if ms >= 3000 {
-            return result("warn", "SLOW_RESPONSE", 3, "响应偏慢", "L1")
+            return result("warn", "SLOW_RESPONSE", 3, "响应偏慢", "slow", "L1")
         }
-        return result("pass", "WEB_OK", 0, "可达，无验证阻断")
+        return result("pass", "WEB_OK", 0, "可达，无验证阻断", "ok")
     }
 
     private func finish(_ result: ClaudeWebProbeResult) {

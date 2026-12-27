@@ -168,13 +168,59 @@ struct L10n {
     var agentSlow: String { en ? "Slow" : "偏慢" }
     var agentUnknown: String { en ? "Unknown" : "未知" }
     var agentOK: String { en ? "OK" : "正常" }
-    var agentSafariNetworkError: String { en ? "Safari network error" : "Safari 网络异常" }
-    var agentSafariWarning: String { en ? "Safari warning" : "Safari 异常" }
+    var agentSafariNetworkError: String { en ? "Safari net err" : "Safari 网络异常" }
+    var agentSafariWarning: String { en ? "Safari warn" : "Safari 异常" }
     var agentSafariBlocked: String { en ? "Safari blocked" : "Safari 受阻" }
     var dimRep: String { en ? "Rep" : "信誉" }
     var dimSvc: String { en ? "Svc" : "服务" }
     var dimNet: String { en ? "Net" : "网络" }
     var dimCon: String { en ? "Con" : "一致" }
+
+    var cliNotFoundError: String {
+        en
+            ? "ip-purity-check CLI not found. Set the repo directory in Settings, or install via pip / Homebrew."
+            : "未找到 ip-purity-check CLI。请在“设置”中填写仓库目录，或先通过 pip / Homebrew 安装。"
+    }
+    var cliEmptyOutputError: String {
+        en ? "CLI returned no output" : "CLI 未返回任何输出"
+    }
+    var cliTimedOutError: String {
+        en ? "CLI check timed out" : "CLI 检测超时"
+    }
+    func cliFailedError(exitCode: Int, detail: String) -> String {
+        let fallback = detail.isEmpty ? (en ? "Unknown error" : "未知错误") : detail
+        return en ? "Check failed (exit \(exitCode)): \(fallback)" : "检测失败 (exit \(exitCode))：\(fallback)"
+    }
+    var keychainReadFailedError: String {
+        en
+            ? "Unable to read Keychain. Unlock it and try again. No credentials were saved."
+            : "无法读取钥匙串，请解锁后重试。未写入任何凭据。"
+    }
+    var keychainRestoredNotice: String {
+        en
+            ? "Restored saved credentials. Re-enter your changes and save again."
+            : "已恢复钥匙串中的原有凭据，请重新填写需要修改的字段并保存。"
+    }
+    var scamalyticsPairIncompleteError: String {
+        en
+            ? "Enter both the Scamalytics URL and key, or clear both. Changing the URL clears the key."
+            : "请同时填写或清空 Scamalytics 地址和密钥。修改地址后需重新填写密钥。"
+    }
+    func keychainSaveFailedError(_ status: OSStatus) -> String {
+        en
+            ? "Failed to save credentials to Keychain (OSStatus \(status))"
+            : "保存到系统钥匙串失败 (OSStatus \(status))"
+    }
+
+    func verdictLabel(_ verdict: String) -> String {
+        switch verdict.uppercased() {
+        case "PASS": return en ? "PASS" : "通过"
+        case "WARN": return en ? "WARN" : "警告"
+        case "FAIL": return en ? "FAIL" : "失败"
+        case "UNKNOWN": return en ? "UNKNOWN" : "未知"
+        default: return verdict
+        }
+    }
 
     func speedTierLabel(_ tier: SpeedTier) -> String {
         switch tier {

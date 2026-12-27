@@ -36,13 +36,38 @@ struct ServiceReport: Codable, Identifiable {
     let latencyMs: Int?
     let reasonCodes: [String]
     let detail: String
+    let detailCodes: [String]?
     let target: Bool
 
     enum CodingKeys: String, CodingKey {
         case id, title, status, layer
         case latencyMs = "latency_ms"
         case reasonCodes = "reason_codes"
-        case detail, target
+        case detail
+        case detailCodes = "detail_codes"
+        case target
+    }
+
+    init(
+        id: String,
+        title: String,
+        status: String,
+        layer: String,
+        latencyMs: Int?,
+        reasonCodes: [String],
+        detail: String,
+        detailCodes: [String]? = nil,
+        target: Bool
+    ) {
+        self.id = id
+        self.title = title
+        self.status = status
+        self.layer = layer
+        self.latencyMs = latencyMs
+        self.reasonCodes = reasonCodes
+        self.detail = detail
+        self.detailCodes = detailCodes
+        self.target = target
     }
 }
 
@@ -127,9 +152,7 @@ struct PurityReport: Codable {
     func agentStatuses(l10n: L10n) -> [AgentServiceStatus] {
         if let v2Services = services, !v2Services.isEmpty {
             return v2Services.map { svc in
-                let detail = svc.detail.isEmpty
-                    ? (svc.latencyMs.map { "\($0)ms" } ?? l10n.agentUnknown)
-                    : svc.detail
+                let detail = CheckLocalization.localizedServiceDetail(for: svc, l10n: l10n)
                 return AgentServiceStatus(id: svc.id, title: svc.title, status: svc.status, detail: detail)
             }
         }
@@ -204,8 +227,7 @@ struct PurityReport: Codable {
             return AgentServiceStatus(id: id, title: title, status: "unknown", detail: detail)
         }
         if let safari, safari.status == "fail" {
-            let netCodes = ["WEB_TIMEOUT", "CONNECT_TIMEOUT", "DNS_FAILURE", "TLS_FAILURE", "CONNECT_REFUSED", "CONNECTION_RESET"]
-            let isNetErr = safari.reasonCode.map { netCodes.contains($0) } ?? false
+            let isNetErr = safari.reasonCode.map { CheckLocalization.transportFailCodes.contains($0) } ?? false
             return AgentServiceStatus(id: id, title: title, status: "fail",
                                       detail: isNetErr ? l10n.agentSafariNetworkError : l10n.agentSafariBlocked)
         }
@@ -275,6 +297,98 @@ struct ProbeTiming: Codable, Equatable {
     }
 }
 
+struct CheckMeta: Codable, Equatable {
+    let httpStatus: Int?
+    let score: Int?
+    let reports: Int?
+    let unconfigured: Bool?
+    let missingIPv4: Bool?
+    let invalidResponse: Bool?
+    let apiError: Bool?
+    let regionDenied: Bool?
+    let incompleteResponse: Bool?
+    let partialResponse: Bool?
+    let unexpectedStatus: Bool?
+    let error: String?
+    let risk: String?
+    let apiMessage: String?
+    let invalidURL: String?
+    let egressState: String?
+    let ipv6State: String?
+    let safariState: String?
+    let flags: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case httpStatus = "http_status"
+        case score, reports, unconfigured
+        case missingIPv4 = "missing_ipv4"
+        case invalidResponse = "invalid_response"
+        case apiError = "api_error"
+        case regionDenied = "region_denied"
+        case incompleteResponse = "incomplete_response"
+        case partialResponse = "partial_response"
+        case unexpectedStatus = "unexpected_status"
+        case error, risk
+        case apiMessage = "api_message"
+        case invalidURL = "invalid_url"
+        case egressState = "egress_state"
+        case ipv6State = "ipv6_state"
+        case safariState = "safari_state"
+        case flags
+    }
+
+    init(
+        httpStatus: Int? = nil,
+        score: Int? = nil,
+        reports: Int? = nil,
+        unconfigured: Bool? = nil,
+        missingIPv4: Bool? = nil,
+        invalidResponse: Bool? = nil,
+        apiError: Bool? = nil,
+        regionDenied: Bool? = nil,
+        incompleteResponse: Bool? = nil,
+        partialResponse: Bool? = nil,
+        unexpectedStatus: Bool? = nil,
+        error: String? = nil,
+        risk: String? = nil,
+        apiMessage: String? = nil,
+        invalidURL: String? = nil,
+        egressState: String? = nil,
+        ipv6State: String? = nil,
+        safariState: String? = nil,
+        flags: [String]? = nil
+    ) {
+        self.httpStatus = httpStatus
+        self.score = score
+        self.reports = reports
+        self.unconfigured = unconfigured
+        self.missingIPv4 = missingIPv4
+        self.invalidResponse = invalidResponse
+        self.apiError = apiError
+        self.regionDenied = regionDenied
+        self.incompleteResponse = incompleteResponse
+        self.partialResponse = partialResponse
+        self.unexpectedStatus = unexpectedStatus
+        self.error = error
+        self.risk = risk
+        self.apiMessage = apiMessage
+        self.invalidURL = invalidURL
+        self.egressState = egressState
+        self.ipv6State = ipv6State
+        self.safariState = safariState
+        self.flags = flags
+    }
+
+    var isEmpty: Bool {
+        httpStatus == nil && score == nil && reports == nil && unconfigured == nil
+            && missingIPv4 == nil && invalidResponse == nil && apiError == nil
+            && regionDenied == nil && incompleteResponse == nil && partialResponse == nil
+            && unexpectedStatus == nil && error == nil && risk == nil && apiMessage == nil
+            && invalidURL == nil && egressState == nil && ipv6State == nil
+            && safariState == nil && flags == nil
+    }
+}
+
 struct CheckItem: Codable, Identifiable {
     let checkId: String?
     let name: String
@@ -288,6 +402,7 @@ struct CheckItem: Codable, Identifiable {
     let layer: String?
     let clientMode: String?
     let timing: ProbeTiming?
+    let meta: CheckMeta?
 
     enum CodingKeys: String, CodingKey {
         case checkId = "id"
@@ -296,7 +411,7 @@ struct CheckItem: Codable, Identifiable {
         case latencyMs = "latency_ms"
         case layer
         case clientMode = "client_mode"
-        case timing
+        case timing, meta
     }
 
     init(
@@ -311,7 +426,8 @@ struct CheckItem: Codable, Identifiable {
         latencyMs: Int? = nil,
         layer: String? = nil,
         clientMode: String? = nil,
-        timing: ProbeTiming? = nil
+        timing: ProbeTiming? = nil,
+        meta: CheckMeta? = nil
     ) {
         self.checkId = checkId
         self.name = name
@@ -325,6 +441,7 @@ struct CheckItem: Codable, Identifiable {
         self.layer = layer
         self.clientMode = clientMode
         self.timing = timing
+        self.meta = meta
     }
 
     var id: String {

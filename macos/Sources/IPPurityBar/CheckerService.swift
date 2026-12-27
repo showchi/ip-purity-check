@@ -3,12 +3,42 @@ import SwiftUI
 
 @MainActor
 final class CheckerService: ObservableObject {
+    enum BannerError: Equatable {
+        case cliNotFound
+        case cliEmptyOutput
+        case cliTimedOut
+        case cliFailed(exitCode: Int, detail: String)
+        case keychainReadFailed
+        case keychainRestored
+        case scamalyticsPairIncomplete
+        case keychainSaveFailed(OSStatus)
+        case raw(String)
+
+        func localizedMessage(l10n: L10n) -> String {
+            switch self {
+            case .cliNotFound: return l10n.cliNotFoundError
+            case .cliEmptyOutput: return l10n.cliEmptyOutputError
+            case .cliTimedOut: return l10n.cliTimedOutError
+            case .cliFailed(let exitCode, let detail): return l10n.cliFailedError(exitCode: exitCode, detail: detail)
+            case .keychainReadFailed: return l10n.keychainReadFailedError
+            case .keychainRestored: return l10n.keychainRestoredNotice
+            case .scamalyticsPairIncomplete: return l10n.scamalyticsPairIncompleteError
+            case .keychainSaveFailed(let status): return l10n.keychainSaveFailedError(status)
+            case .raw(let text): return text
+            }
+        }
+    }
+
     @Published var report: PurityReport?
     @Published var isChecking = false
-    @Published var errorMessage: String?
+    @Published private(set) var activeError: BannerError?
     @Published var lastUpdated: Date?
     @Published var history: [HistorySnapshot] = []
     @Published var copiedIP = false
+
+    var errorMessage: String? {
+        activeError?.localizedMessage(l10n: l10n)
+    }
 
     @AppStorage("customProxy") private var savedProxy: String = ""
     @AppStorage("repoPath") private var savedRepoPath: String = CheckerService.defaultRepoPath()
@@ -70,9 +100,7 @@ final class CheckerService: ObservableObject {
     ) -> Bool {
         if !keychainLoaded {
             guard let recovered = reload() else {
-                errorMessage = l10n.en
-                    ? "Unable to read Keychain. Unlock it and try again. No credentials were saved."
-                    : "无法读取钥匙串，请解锁后重试。未写入任何凭据。"
+                activeError = .keychainReadFailed
                 return false
             }
             keychainLoaded = true
@@ -80,24 +108,18 @@ final class CheckerService: ObservableObject {
             if !recovered.isEmpty {
                 recoveredCredentials = recovered
                 restoreCredentials(recovered)
-                errorMessage = l10n.en
-                    ? "Restored saved credentials. Re-enter your changes and save again."
-                    : "已恢复钥匙串中的原有凭据，请重新填写需要修改的字段并保存。"
+                activeError = .keychainRestored
                 return false
             }
         }
         let candidate = draftCredentials
         if candidate.scamalyticsURL.isEmpty != candidate.scamalyticsKey.isEmpty {
-            errorMessage = l10n.en
-                ? "Enter both the Scamalytics URL and key, or clear both. Changing the URL clears the key."
-                : "请同时填写或清空 Scamalytics 地址和密钥。修改地址后需重新填写密钥。"
+            activeError = .scamalyticsPairIncomplete
             return false
         }
         let status = save(candidate)
         if status != errSecSuccess {
-            errorMessage = l10n.en
-                ? "Failed to save credentials to Keychain (OSStatus \(status))"
-                : "保存到系统钥匙串失败 (OSStatus \(status))"
+            activeError = .keychainSaveFailed(status)
             return false
         }
         let proxy = customProxy.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -110,7 +132,7 @@ final class CheckerService: ObservableObject {
         report = nil
         lastUpdated = nil
         copiedIP = false
-        errorMessage = nil
+        activeError = nil
         return true
     }
 
@@ -313,7 +335,7 @@ final class CheckerService: ObservableObject {
         repeat {
             let input = pendingCheck ?? configuration
             pendingCheck = nil
-            errorMessage = nil
+            activeError = nil
             do {
                 let merged = try await operation(input)
                 guard pendingCheck == nil else { continue }
@@ -336,8 +358,12 @@ final class CheckerService: ObservableObject {
                     history = Array(history.filter { $0.timestamp >= cutoff }.prefix(maxHistory))
                     persist(history)
                 }
+            } catch let cliError as CLIExecutionError {
+                if pendingCheck == nil { activeError = cliError.bannerError }
+            } catch ProcessRunnerError.timedOut {
+                if pendingCheck == nil { activeError = .cliTimedOut }
             } catch {
-                if pendingCheck == nil { errorMessage = error.localizedDescription }
+                if pendingCheck == nil { activeError = .raw(error.localizedDescription) }
             }
         } while pendingCheck != nil
     }
@@ -415,7 +441,8 @@ final class CheckerService: ObservableObject {
                 details: "macOS ProxyConfiguration(httpCONNECTProxy:) 未配置 TLS；仅保留 CLI 检测结果",
                 penalty: 0,
                 reasonCode: "PROXY_UNSUPPORTED",
-                layer: "supplemental"
+                layer: "supplemental",
+                safariState: "https_proxy_skipped"
             )
             merged = Self.insertingClaudeProbe(skipProbe, into: decoded, comparable: false)
         } else {
@@ -432,6 +459,7 @@ final class CheckerService: ObservableObject {
             ? probe.reasonCode
             : (safariIsChallenge ? "WEB_CHALLENGE" : nil)
         let resolvedLayer = comparable ? (probe.layer.isEmpty ? "L2" : probe.layer) : "supplemental"
+        let safariMeta = CheckMeta(httpStatus: probe.httpStatus, safariState: probe.safariState)
         let safariCheck = CheckItem(
             checkId: "claude_web_safari",
             name: "服务: Claude Web (Safari 内核)",
@@ -441,8 +469,10 @@ final class CheckerService: ObservableObject {
             penalty: comparable ? probe.penalty : 0,
             critical: false,
             reasonCode: resolvedReason,
+            latencyMs: probe.latencyMs,
             layer: resolvedLayer,
-            clientMode: "webkit"
+            clientMode: "webkit",
+            meta: safariMeta.isEmpty ? nil : safariMeta
         )
         if let idx = newChecks.firstIndex(where: { $0.checkId == "claude_web_safari" }) {
             newChecks[idx] = safariCheck
@@ -506,7 +536,6 @@ final class CheckerService: ObservableObject {
             let newSvcDetail: String
             var newLayer = old.layer
             var newReasonCodes = old.reasonCodes
-            let latencyPrefix = old.latencyMs.map { "\($0)ms · " } ?? ""
             // 与 Python 服务聚合保持一致，补充原因码但不降低已有失败的严重程度。
             let reason = safariIsChallenge ? "WEB_CHALLENGE" : probe.reasonCode
             if !reason.isEmpty && !newReasonCodes.contains(reason) {
@@ -516,6 +545,7 @@ final class CheckerService: ObservableObject {
             // curl 无有效结果时先恢复 API 自身的状态，再合并 Safari。
             var baseStatus = old.status
             var baseDetail = old.detail
+            var baseDetailCodes = old.detailCodes
             let hasEndpointEvidence = probeLayer != "detector"
                 && !["NETWORK_OFFLINE", "PROXY_AUTH_REQUIRED", "CLIENT_UNAVAILABLE", "PROXY_UNSUPPORTED"].contains(probe.reasonCode)
                 && ["pass", "warn", "fail"].contains(probe.status)
@@ -526,31 +556,38 @@ final class CheckerService: ObservableObject {
                 baseStatus = api.status
                 newLayer = api.layer ?? (api.status == "warn" ? "L2" : "L1")
                 if api.status == "warn" {
-                    let apiHint: String
-                    switch api.reasonCode {
-                    case "SERVICE_RATE_LIMITED": apiHint = "API 限流"
-                    case "SERVICE_UNAVAILABLE": apiHint = "API 服务异常"
-                    case "SLOW_RESPONSE": apiHint = "API 响应偏慢"
-                    case "API_CHALLENGE": apiHint = "API 需验证"
-                    default: apiHint = l10n.agentSlow
-                    }
-                    baseDetail = old.latencyMs.map { "\($0)ms · \(apiHint)" } ?? apiHint
+                    let apiCode = CheckLocalization.warningDetailCode(
+                        for: api.reasonCode, layer: api.layer, scope: "api"
+                    )
+                    baseDetailCodes = old.latencyMs != nil ? ["latency", apiCode] : [apiCode]
                 } else {
-                    baseDetail = old.latencyMs.map { "\($0)ms" } ?? l10n.agentOK
+                    baseDetailCodes = old.latencyMs != nil ? ["latency"] : ["ok"]
                 }
+                baseDetail = CheckLocalization.renderDetailCodes(baseDetailCodes ?? [], latencyMs: old.latencyMs, l10n: l10n)
             }
+            var newDetailCodes = baseDetailCodes
             if claudeAPICheck?.status == "fail" || baseStatus == "fail" {
                 newSvcStatus = "fail"
                 newSvcDetail = baseDetail
             } else if probe.status == "fail" && (baseStatus == "pass" || baseStatus == "warn") {
                 newSvcStatus = "fail"
-                let failure = probeLayer == "L1" ? l10n.agentSafariNetworkError : l10n.agentSafariBlocked
-                newSvcDetail = claudeAPICheck?.reasonCode == "PROXY_AUTH_REQUIRED"
-                    ? failure + " · API " + old.detail : failure
+                let failureCode = CheckLocalization.transportFailCodes.contains(probe.reasonCode)
+                    ? "safari:network_error"
+                    : "safari:blocked"
+                if claudeAPICheck?.reasonCode == "PROXY_AUTH_REQUIRED" {
+                    newDetailCodes = [failureCode, "api:proxy_auth"]
+                } else {
+                    newDetailCodes = [failureCode]
+                }
+                newSvcDetail = CheckLocalization.renderDetailCodes(newDetailCodes ?? [], latencyMs: old.latencyMs, l10n: l10n)
                 newLayer = probeLayer
             } else if probe.status == "warn" && baseStatus == "pass" {
                 newSvcStatus = "warn"
-                newSvcDetail = latencyPrefix + (safariIsChallenge ? l10n.agentWebVerify : l10n.agentSafariWarning)
+                let warnCode = CheckLocalization.warningDetailCode(
+                    for: reason, layer: probeLayer, scope: "safari"
+                )
+                newDetailCodes = old.latencyMs != nil ? ["latency", warnCode] : [warnCode]
+                newSvcDetail = CheckLocalization.renderDetailCodes(newDetailCodes ?? [], latencyMs: old.latencyMs, l10n: l10n)
                 newLayer = probeLayer
             } else {
                 newSvcStatus = baseStatus
@@ -559,7 +596,7 @@ final class CheckerService: ObservableObject {
             svcs[sIdx] = ServiceReport(
                 id: old.id, title: old.title, status: newSvcStatus,
                 layer: newLayer, latencyMs: old.latencyMs, reasonCodes: newReasonCodes,
-                detail: newSvcDetail, target: old.target
+                detail: newSvcDetail, detailCodes: newDetailCodes, target: old.target
             )
             newServices = svcs
         }
@@ -741,11 +778,7 @@ final class CheckerService: ObservableObject {
             }
             args = ["-m", "ip_purity_check", "--json"]
         } else {
-            throw NSError(
-                domain: "IPPurityBar",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "未找到 ip-purity-check CLI。请在“设置”中填写仓库目录，或先通过 pip / Homebrew 安装。"]
-            )
+            throw CLIExecutionError.cliNotFound
         }
 
         // 通过 ALL_PROXY 环境变量传递代理地址，避免含账密的 URL 出现在子进程命令行 (ps) 中
@@ -762,21 +795,35 @@ final class CheckerService: ObservableObject {
         // 退出码 0 (PASS/WARN)、2 (FAIL) 和 3 (UNKNOWN) 都会输出合法 JSON
         if process.terminationStatus == 0 || process.terminationStatus == 2 || process.terminationStatus == 3 {
             guard !outData.isEmpty else {
-                throw NSError(
-                    domain: "IPPurityBar",
-                    code: Int(process.terminationStatus),
-                    userInfo: [NSLocalizedDescriptionKey: "CLI 未返回任何输出"]
-                )
+                throw CLIExecutionError.emptyOutput
             }
             return outData
         }
 
-        let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "未知错误"
-        throw NSError(
-            domain: "IPPurityBar",
-            code: Int(process.terminationStatus),
-            userInfo: [NSLocalizedDescriptionKey: "检测失败 (exit \(process.terminationStatus))：\(errText)"]
-        )
+        let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        throw CLIExecutionError.failed(exitCode: Int(process.terminationStatus), detail: errText)
+    }
+
+    enum CLIExecutionError: Error, LocalizedError {
+        case cliNotFound
+        case emptyOutput
+        case failed(exitCode: Int, detail: String)
+
+        var bannerError: BannerError {
+            switch self {
+            case .cliNotFound: return .cliNotFound
+            case .emptyOutput: return .cliEmptyOutput
+            case .failed(let exitCode, let detail): return .cliFailed(exitCode: exitCode, detail: detail)
+            }
+        }
+
+        func localizedMessage(l10n: L10n) -> String {
+            bannerError.localizedMessage(l10n: l10n)
+        }
+
+        var errorDescription: String? {
+            localizedMessage(l10n: L10n(en: AppLanguage.system.isEnglish))
+        }
     }
 
     private nonisolated static func findPython() -> String {

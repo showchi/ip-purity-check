@@ -188,6 +188,7 @@ class CheckResult:
     layer: str = ""  # "L1" | "L2" | "reputation" | "egress"
     client_mode: str = ""  # "curl" | "urllib" | "browser-tls" | "webkit"
     timing: Optional[Dict[str, Any]] = None
+    meta: Optional[Dict[str, Any]] = None
 
     @property
     def effective_reason_code(self) -> str:
@@ -230,6 +231,7 @@ class ServiceAssessment:
     latency_ms: Optional[int] = None
     reason_codes: List[str] = field(default_factory=list)
     detail: str = ""
+    detail_codes: Optional[List[str]] = None
     target: bool = True
 
 

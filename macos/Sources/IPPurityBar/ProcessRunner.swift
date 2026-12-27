@@ -1,6 +1,29 @@
 import Darwin
 import Foundation
 
+enum ProcessRunnerError: Error, CustomNSError, LocalizedError {
+    case timedOut(isRecompute: Bool)
+
+    static var errorDomain: String { "IPPurityBar" }
+
+    var errorCode: Int {
+        switch self {
+        case .timedOut: return 124
+        }
+    }
+
+    var errorUserInfo: [String: Any] {
+        [NSLocalizedDescriptionKey: errorDescription ?? ""]
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .timedOut(let isRecompute):
+            return isRecompute ? "recompute timed out" : L10n(en: AppLanguage.system.isEnglish).cliTimedOutError
+        }
+    }
+}
+
 enum ProcessRunner {
     /// 三条管道与子进程退出共享单调时钟截止时间。即使后代继承管道，也不会留下阻塞的读写任务。
     static func run(_ process: Process, input: Data? = nil, timeout: TimeInterval) throws -> (stdout: Data, stderr: Data) {
@@ -31,9 +54,7 @@ enum ProcessRunner {
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
         try process.run()
-        let timeoutError = NSError(domain: "IPPurityBar", code: 124, userInfo: [
-            NSLocalizedDescriptionKey: input == nil ? "CLI 检测超时" : "recompute timed out"
-        ])
+        let timeoutError = ProcessRunnerError.timedOut(isRecompute: input != nil)
         do {
             var pipes = [
                 pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0),

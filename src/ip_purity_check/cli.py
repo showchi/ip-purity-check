@@ -1017,6 +1017,7 @@ def _evaluate_service_probe_core(
             latency_ms=resp.latency_ms,
             layer="L1",
             client_mode=effective_mode,
+            meta={"http_status": 407},
         )
 
     country_block = _has_unsupported_country(resp, structured_only=kind == "web") if resp.status > 0 else False
@@ -1043,6 +1044,7 @@ def _evaluate_service_probe_core(
                     latency_ms=resp.latency_ms,
                     layer="L1",
                     client_mode=effective_mode,
+                    meta={"http_status": resp.status, "partial_response": True, "error": resp.error or "timeout"},
                 )
             if err_type == "PROXY_AUTH_REQUIRED":
                 return CheckResult(
@@ -1057,6 +1059,7 @@ def _evaluate_service_probe_core(
                     latency_ms=resp.latency_ms,
                     layer="L1",
                     client_mode=effective_mode,
+                    meta={"error": resp.error or "HTTP 407"},
                 )
             if err_type in CAPABILITY_ERROR_CODES:
                 return CheckResult(
@@ -1070,6 +1073,7 @@ def _evaluate_service_probe_core(
                     latency_ms=resp.latency_ms,
                     layer="L1",
                     client_mode=effective_mode,
+                    meta={"error": resp.error or err_type},
                 )
             reason_code = (
                 ("API_TIMEOUT" if kind == "api" else "WEB_TIMEOUT")
@@ -1087,6 +1091,7 @@ def _evaluate_service_probe_core(
                 latency_ms=resp.latency_ms,
                 layer="L1",
                 client_mode=effective_mode,
+                meta={"error": resp.error or "timeout"},
             )
 
     explicit_cf_challenge = "challenge" in resp.headers.get("cf-mitigated", "").lower()
@@ -1106,6 +1111,7 @@ def _evaluate_service_probe_core(
                 latency_ms=resp.latency_ms,
                 layer="L2",
                 client_mode=effective_mode,
+                meta={"http_status": resp.status},
             )
         details = (
             "模拟浏览器 TLS 指纹后仍触发质询，说明该出口 IP 在目标平台信誉偏低，容易反复弹盾"
@@ -1124,6 +1130,7 @@ def _evaluate_service_probe_core(
             latency_ms=resp.latency_ms,
             layer="L2",
             client_mode=effective_mode,
+            meta={"http_status": resp.status},
         )
 
     if resp.status == 429 and not country_block:
@@ -1138,6 +1145,7 @@ def _evaluate_service_probe_core(
             latency_ms=resp.latency_ms,
             layer="L2",
             client_mode=effective_mode,
+            meta={"http_status": 429},
         )
 
     if 500 <= resp.status <= 599 and not country_block:
@@ -1152,10 +1160,14 @@ def _evaluate_service_probe_core(
             latency_ms=resp.latency_ms,
             layer="L2",
             client_mode=effective_mode,
+            meta={"http_status": resp.status},
         )
 
     if resp.status in (403, 451) or country_block:
         hint = "明确返回不支持的地区" if country_block else "可能存在地区限制或 WAF 拦截"
+        deny_meta: Dict[str, Any] = {"http_status": resp.status}
+        if country_block:
+            deny_meta["region_denied"] = True
         return CheckResult(
             name=f"服务: {name}",
             status="fail",
@@ -1168,6 +1180,7 @@ def _evaluate_service_probe_core(
             latency_ms=resp.latency_ms,
             layer="L2",
             client_mode=effective_mode,
+            meta=deny_meta,
         )
 
     if country_block is None:
@@ -1179,6 +1192,7 @@ def _evaluate_service_probe_core(
             penalty=0,
             id=probe_id, reason_code="PROBE_ERROR", layer="detector",
             latency_ms=resp.latency_ms, client_mode=effective_mode,
+            meta={"http_status": resp.status, "incomplete_response": True},
         ))
 
     if kind == "api":
@@ -1207,6 +1221,7 @@ def _evaluate_service_probe_core(
                 latency_ms=resp.latency_ms,
                 layer="L1",
                 client_mode=effective_mode,
+                meta={"http_status": resp.status},
             )
     else:
         if resp.status in (200, 301, 302, 303, 307, 308):
@@ -1222,6 +1237,7 @@ def _evaluate_service_probe_core(
                 latency_ms=resp.latency_ms,
                 layer="L1",
                 client_mode=effective_mode,
+                meta={"http_status": resp.status},
             )
 
     return CheckResult(
@@ -1234,6 +1250,7 @@ def _evaluate_service_probe_core(
         latency_ms=resp.latency_ms,
         layer="L1",
         client_mode=effective_mode,
+        meta={"http_status": resp.status, "unexpected_status": True},
     )
 
 
@@ -1255,6 +1272,7 @@ def evaluate_ipv6_leak(
                 id="ipv6_leak",
                 reason_code="IPV6_UNVERIFIED",
                 layer="egress",
+                meta={"ipv6_state": "unverified_probe"},
             )
         return CheckResult(
             name="IPv6 泄漏检测",
@@ -1262,6 +1280,7 @@ def evaluate_ipv6_leak(
             summary="未检测到 IPv6 出口（无 IPv6 泄漏风险）",
             id="ipv6_leak",
             layer="egress",
+            meta={"ipv6_state": "no_ipv6"},
         )
     if not ipv6_country or not ipv4_country:
         return CheckResult(
@@ -1273,6 +1292,7 @@ def evaluate_ipv6_leak(
             id="ipv6_leak",
             reason_code="IPV6_UNVERIFIED",
             layer="egress",
+            meta={"ipv6_state": "unverified_no_country"},
         )
     if ipv4_country.upper() != ipv6_country.upper():
         return CheckResult(
@@ -1284,6 +1304,7 @@ def evaluate_ipv6_leak(
             id="ipv6_leak",
             reason_code="IPV6_COUNTRY_MISMATCH",
             layer="egress",
+            meta={"ipv6_state": "mismatch"},
         )
     return CheckResult(
         name="IPv6 泄漏检测",
@@ -1292,6 +1313,7 @@ def evaluate_ipv6_leak(
         details=f"IPv6: {ipv6}",
         id="ipv6_leak",
         layer="egress",
+        meta={"ipv6_state": "match"},
     )
 
 
@@ -1594,9 +1616,16 @@ _RISK_NAMES = {
 }
 
 
-def _risk_unavailable(provider: str, summary: str = "缺少 IPv4，未执行查询") -> CheckResult:
+def _risk_unavailable(
+    provider: str,
+    summary: str = "缺少 IPv4，未执行查询",
+    meta: Optional[Dict[str, Any]] = None,
+) -> CheckResult:
+    resolved_meta = meta if meta is not None else (
+        {"missing_ipv4": True} if summary == "缺少 IPv4，未执行查询" else {"invalid_response": True}
+    )
     return CheckResult(name=_RISK_NAMES[provider], status="unknown", summary=summary,
-                       id=provider, reason_code="DATA_QUALITY", layer="reputation")
+                       id=provider, reason_code="DATA_QUALITY", layer="reputation", meta=resolved_meta)
 
 
 def check_abuseipdb(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult:
@@ -1608,6 +1637,7 @@ def check_abuseipdb(ip: str, proxy: str, direct: bool, timeout: float) -> CheckR
             summary="未配置 ABUSEIPDB_API_KEY（已提供网页补检链接）",
             id="abuseipdb",
             layer="reputation",
+            meta={"unconfigured": True},
         )
     if not ip:
         return _risk_unavailable("abuseipdb")
@@ -1617,27 +1647,28 @@ def check_abuseipdb(ip: str, proxy: str, direct: bool, timeout: float) -> CheckR
         headers={"Key": api_key, "Accept": "application/json"},
     )
     if not resp.ok:
-        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary=f"网络请求失败 ({resp.error or 'timeout'})", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary=f"网络请求失败 ({resp.error or 'timeout'})", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation", meta={"error": resp.error or "timeout"})
     if resp.status == 429:
-        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary="API 触发限流 (HTTP 429)", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary="API 触发限流 (HTTP 429)", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation", meta={"http_status": 429})
     if resp.status in (401, 403):
-        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary=f"API 鉴权失败 (HTTP {resp.status})，请检查 Key", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary=f"API 鉴权失败 (HTTP {resp.status})，请检查 Key", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation", meta={"http_status": resp.status})
     if resp.status != 200:
-        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary=f"API 查询失败 (HTTP {resp.status})", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary=f"API 查询失败 (HTTP {resp.status})", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation", meta={"http_status": resp.status})
     data = _safe_json(resp.body).get("data")
     if not isinstance(data, dict) or "abuseConfidenceScore" not in data:
-        return CheckResult(name="AbuseIPDB 滥用库", status="unknown", summary="API 返回格式异常", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="AbuseIPDB 滥用库", status="unknown", summary="API 返回格式异常", id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation", meta={"invalid_response": True})
     score, err = _parse_score_0_100(data.get("abuseConfidenceScore"))
     if score is None:
-        return CheckResult(name="AbuseIPDB 滥用库", status="unknown", summary=err, id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="AbuseIPDB 滥用库", status="unknown", summary=err, id="abuseipdb", reason_code="DATA_QUALITY", layer="reputation", meta={"invalid_response": True})
     reports = data.get("totalReports")
     if isinstance(reports, bool) or not isinstance(reports, int) or reports < 0:
         return _risk_unavailable("abuseipdb", "API 返回的举报次数无效")
+    score_meta = {"score": score, "reports": reports}
     if score >= 50:
-        return CheckResult(name="AbuseIPDB 滥用库", status="fail", summary=f"高风险 (置信分 {score}, 举报 {reports} 次)", penalty=25, id="abuseipdb", reason_code="REPUTATION_HIGH_RISK", layer="reputation")
+        return CheckResult(name="AbuseIPDB 滥用库", status="fail", summary=f"高风险 (置信分 {score}, 举报 {reports} 次)", penalty=25, id="abuseipdb", reason_code="REPUTATION_HIGH_RISK", layer="reputation", meta=score_meta)
     if score >= 15 or reports >= 5:
-        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary=f"轻中度历史举报 (置信分 {score}, 举报 {reports} 次)", penalty=10, id="abuseipdb", layer="reputation")
-    return CheckResult(name="AbuseIPDB 滥用库", status="pass", summary=f"干净 (置信分 {score}, 举报 {reports} 次)", id="abuseipdb", layer="reputation")
+        return CheckResult(name="AbuseIPDB 滥用库", status="warn", summary=f"轻中度历史举报 (置信分 {score}, 举报 {reports} 次)", penalty=10, id="abuseipdb", reason_code="", layer="reputation", meta=score_meta)
+    return CheckResult(name="AbuseIPDB 滥用库", status="pass", summary=f"干净 (置信分 {score}, 举报 {reports} 次)", id="abuseipdb", layer="reputation", meta=score_meta)
 
 
 def check_ipqs(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult:
@@ -1649,6 +1680,7 @@ def check_ipqs(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult
             summary="未配置 IPQS_API_KEY（已提供 Scamalytics 补检链接）",
             id="ipqs",
             layer="reputation",
+            meta={"unconfigured": True},
         )
     if not ip:
         return _risk_unavailable("ipqs")
@@ -1658,31 +1690,34 @@ def check_ipqs(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult
     )
     resp = http_get(url, proxy, direct, timeout=timeout)
     if not resp.ok:
-        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=f"网络请求失败 ({resp.error or 'timeout'})", id="ipqs", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=f"网络请求失败 ({resp.error or 'timeout'})", id="ipqs", reason_code="DATA_QUALITY", layer="reputation", meta={"error": resp.error or "timeout"})
     if resp.status == 429:
-        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary="API 触发限流 (HTTP 429)", id="ipqs", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary="API 触发限流 (HTTP 429)", id="ipqs", reason_code="DATA_QUALITY", layer="reputation", meta={"http_status": 429})
     if resp.status != 200:
-        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=f"API 查询失败 (HTTP {resp.status})", id="ipqs", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=f"API 查询失败 (HTTP {resp.status})", id="ipqs", reason_code="DATA_QUALITY", layer="reputation", meta={"http_status": resp.status})
     data = _safe_json(resp.body)
     if not isinstance(data.get("success"), bool):
         return _risk_unavailable("ipqs", "API 返回的成功标志无效")
     if not data["success"]:
-        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=str(data.get("message", "API 返回失败")), id="ipqs", reason_code="DATA_QUALITY", layer="reputation")
+        raw_msg = _clean_str(data.get("message"))
+        msg_meta: Dict[str, Any] = {"api_message": raw_msg} if raw_msg else {"api_error": True}
+        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=str(data.get("message", "API 返回失败")), id="ipqs", reason_code="DATA_QUALITY", layer="reputation", meta=msg_meta)
     fraud, err = _parse_score_0_100(data.get("fraud_score"))
     if fraud is None:
-        return CheckResult(name="IPQualityScore 欺诈分", status="unknown", summary=err, id="ipqs", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="IPQualityScore 欺诈分", status="unknown", summary=err, id="ipqs", reason_code="DATA_QUALITY", layer="reputation", meta={"invalid_response": True})
     flag_names = ("proxy", "vpn", "tor", "recent_abuse")
     if any(k in data and not isinstance(data[k], bool) for k in flag_names):
         return _risk_unavailable("ipqs", "API 返回的风险标志无效")
     flags = [k for k in flag_names if data.get(k)]
     flag_str = ", ".join(flags) if flags else "无"
+    score_meta: Dict[str, Any] = {"score": fraud, "flags": flags}
     if data.get("recent_abuse") or fraud >= 90:
-        return CheckResult(name="IPQualityScore 欺诈分", status="fail", summary=f"高风险 (分值 {fraud}/100, 标记: {flag_str})", penalty=25, id="ipqs", reason_code="REPUTATION_HIGH_RISK", layer="reputation")
+        return CheckResult(name="IPQualityScore 欺诈分", status="fail", summary=f"高风险 (分值 {fraud}/100, 标记: {flag_str})", penalty=25, id="ipqs", reason_code="REPUTATION_HIGH_RISK", layer="reputation", meta=score_meta)
     if fraud >= 85:
-        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=f"偏高风险 (分值 {fraud}/100, 标记: {flag_str})", penalty=12, id="ipqs", layer="reputation")
+        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=f"偏高风险 (分值 {fraud}/100, 标记: {flag_str})", penalty=12, id="ipqs", layer="reputation", meta=score_meta)
     if fraud >= 70 or flags:
-        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=f"中度风险/代理特征 (分值 {fraud}/100, 标记: {flag_str})", penalty=6, id="ipqs", layer="reputation")
-    return CheckResult(name="IPQualityScore 欺诈分", status="pass", summary=f"低风险 (分值 {fraud}/100, 标记: {flag_str})", id="ipqs", layer="reputation")
+        return CheckResult(name="IPQualityScore 欺诈分", status="warn", summary=f"中度风险/代理特征 (分值 {fraud}/100, 标记: {flag_str})", penalty=6, id="ipqs", layer="reputation", meta=score_meta)
+    return CheckResult(name="IPQualityScore 欺诈分", status="pass", summary=f"低风险 (分值 {fraud}/100, 标记: {flag_str})", id="ipqs", layer="reputation", meta=score_meta)
 
 
 def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> CheckResult:
@@ -1695,6 +1730,7 @@ def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> Chec
             summary="未配置 SCAMALYTICS_API_URL / SCAMALYTICS_API_KEY（已提供网页补检链接）",
             id="scamalytics",
             layer="reputation",
+            meta={"unconfigured": True},
         )
     if not ip:
         return _risk_unavailable("scamalytics")
@@ -1706,6 +1742,7 @@ def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> Chec
             id="scamalytics",
             reason_code="DATA_QUALITY",
             layer="reputation",
+            meta={"invalid_url": "non_https"},
         )
     if "?" in api_url or "key=" in api_url.lower():
         return CheckResult(
@@ -1715,6 +1752,7 @@ def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> Chec
             id="scamalytics",
             reason_code="DATA_QUALITY",
             layer="reputation",
+            meta={"invalid_url": "has_query"},
         )
     url = (
         f"{api_url}?key={urllib.parse.quote(api_key, safe='')}"
@@ -1722,13 +1760,13 @@ def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> Chec
     )
     resp = http_get(url, proxy, direct, timeout=timeout)
     if not resp.ok:
-        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"网络请求失败 ({resp.error or 'timeout'})", id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"网络请求失败 ({resp.error or 'timeout'})", id="scamalytics", reason_code="DATA_QUALITY", layer="reputation", meta={"error": resp.error or "timeout"})
     if resp.status == 429:
-        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary="API 触发限流 (HTTP 429)", id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary="API 触发限流 (HTTP 429)", id="scamalytics", reason_code="DATA_QUALITY", layer="reputation", meta={"http_status": 429})
     if resp.status in (401, 403):
-        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"API 鉴权失败 (HTTP {resp.status})，请检查 Key/URL", id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"API 鉴权失败 (HTTP {resp.status})，请检查 Key/URL", id="scamalytics", reason_code="DATA_QUALITY", layer="reputation", meta={"http_status": resp.status})
     if resp.status != 200:
-        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"API 查询失败 (HTTP {resp.status})", id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"API 查询失败 (HTTP {resp.status})", id="scamalytics", reason_code="DATA_QUALITY", layer="reputation", meta={"http_status": resp.status})
     raw = _safe_json(resp.body)
     sc = raw.get("scamalytics", raw)
     if not isinstance(sc, dict):
@@ -1740,22 +1778,26 @@ def check_scamalytics(ip: str, proxy: str, direct: bool, timeout: float) -> Chec
             return _risk_unavailable("scamalytics", "API 返回的状态无效")
         if status in ("error", "failed", "failure"):
             return CheckResult(name="Scamalytics 欺诈分", status="warn", summary="API 返回错误",
-                               id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
+                               id="scamalytics", reason_code="DATA_QUALITY", layer="reputation",
+                               meta={"api_error": True})
         if any(k in record and not _clean_str(record[k]) for k in ("risk", "scamalytics_risk")):
             return _risk_unavailable("scamalytics", "API 返回的风险等级无效")
     raw_score = sc.get("scamalytics_score") if "scamalytics_score" in sc else sc.get("score")
     score, err = _parse_score_0_100(raw_score)
     if score is None:
-        return CheckResult(name="Scamalytics 欺诈分", status="unknown", summary=err, id="scamalytics", reason_code="DATA_QUALITY", layer="reputation")
+        return CheckResult(name="Scamalytics 欺诈分", status="unknown", summary=err, id="scamalytics", reason_code="DATA_QUALITY", layer="reputation", meta={"invalid_response": True})
     risk = (sc.get("scamalytics_risk") or sc.get("risk") or "").lower().strip()
     risk_suffix = f", 风险: {risk}" if risk else ""
+    score_meta: Dict[str, Any] = {"score": score}
+    if risk:
+        score_meta["risk"] = risk
     if score >= 75 or risk in ("very high", "very_high"):
-        return CheckResult(name="Scamalytics 欺诈分", status="fail", summary=f"高风险 (分值 {score}/100{risk_suffix})", penalty=25, id="scamalytics", reason_code="REPUTATION_HIGH_RISK", layer="reputation")
+        return CheckResult(name="Scamalytics 欺诈分", status="fail", summary=f"高风险 (分值 {score}/100{risk_suffix})", penalty=25, id="scamalytics", reason_code="REPUTATION_HIGH_RISK", layer="reputation", meta=score_meta)
     if score >= 40 or risk == "high":
-        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"偏高风险 (分值 {score}/100{risk_suffix})", penalty=12, id="scamalytics", layer="reputation")
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"偏高风险 (分值 {score}/100{risk_suffix})", penalty=12, id="scamalytics", layer="reputation", meta=score_meta)
     if score >= 20 or risk == "medium":
-        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"中度风险 (分值 {score}/100{risk_suffix})", penalty=5, id="scamalytics", layer="reputation")
-    return CheckResult(name="Scamalytics 欺诈分", status="pass", summary=f"低风险 (分值 {score}/100{risk_suffix})", id="scamalytics", layer="reputation")
+        return CheckResult(name="Scamalytics 欺诈分", status="warn", summary=f"中度风险 (分值 {score}/100{risk_suffix})", penalty=5, id="scamalytics", layer="reputation", meta=score_meta)
+    return CheckResult(name="Scamalytics 欺诈分", status="pass", summary=f"低风险 (分值 {score}/100{risk_suffix})", id="scamalytics", layer="reputation", meta=score_meta)
 
 
 def _parse_target_services(raw: Optional[str]) -> Tuple[str, ...]:
@@ -1889,6 +1931,7 @@ def run_all_checks(
                 reason_code="PROBE_ERROR",
                 layer="detector",
                 client_mode=mode,
+                meta={"invalid_response": True},
             ))
 
     target_service_checks = [_safe_eval_probe(p) for p in SERVICE_PROBES]
@@ -1905,6 +1948,7 @@ def run_all_checks(
             id="egress_ip",
             reason_code="COUNTRY_UNKNOWN",
             layer="egress",
+            meta={"egress_state": "country_unknown"},
         ))
     elif report.country in RESTRICTED_COUNTRIES:
         if v4.get("country_trusted", True):
@@ -1918,6 +1962,7 @@ def run_all_checks(
                 id="egress_ip",
                 reason_code="COUNTRY_RESTRICTED",
                 layer="egress",
+                meta={"egress_state": "restricted"},
             ))
         else:
             checks.append(CheckResult(
@@ -1930,6 +1975,7 @@ def run_all_checks(
                 id="egress_ip",
                 reason_code="COUNTRY_UNVERIFIED_HTTP",
                 layer="egress",
+                meta={"egress_state": "restricted_http_only"},
             ))
     elif report.country in PREFERRED_COUNTRIES:
         checks.append(CheckResult(
@@ -1944,6 +1990,7 @@ def run_all_checks(
             id="egress_ip",
             reason_code="IP_SOURCE_MISMATCH" if conflicts else "",
             layer="egress",
+            meta={"egress_state": "preferred_conflict" if conflicts else "preferred"},
         ))
     else:
         checks.append(CheckResult(
@@ -1955,6 +2002,7 @@ def run_all_checks(
             id="egress_ip",
             reason_code="COUNTRY_UNKNOWN" if not report.country else "COUNTRY_UNLISTED",
             layer="egress",
+            meta={"egress_state": "unlisted"},
         ))
 
     type_map = {
@@ -2186,6 +2234,7 @@ def _derive_missing_ipv4_egress_check(
             id="egress_ip",
             reason_code="IPV4_UNAVAILABLE",
             layer="egress",
+            meta={"egress_state": "missing_ipv4_no_evidence"},
         )
     all_target_cap_limited = all(
         c.status == "unknown" and c.effective_reason_code in CAPABILITY_ERROR_CODES
@@ -2208,6 +2257,7 @@ def _derive_missing_ipv4_egress_check(
             id="egress_ip",
             reason_code="IPV4_UNAVAILABLE",
             layer="egress",
+            meta={"egress_state": "missing_ipv4_cap_limited"},
         )
     if any_target_reachable:
         return CheckResult(
@@ -2220,6 +2270,7 @@ def _derive_missing_ipv4_egress_check(
             id="egress_ip",
             reason_code="IPV4_UNAVAILABLE",
             layer="egress",
+            meta={"egress_state": "missing_ipv4_services_ok"},
         )
     # F01: 只有全部非能力/非认证目标探测均为明确传输故障时，才推导整体出口断网；
     # 若存在任何 HTTP 响应 (403/451/挑战/重定向超限等)，不得误判为出口断网
@@ -2252,6 +2303,7 @@ def _derive_missing_ipv4_egress_check(
             id="egress_ip",
             reason_code="IPV4_UNAVAILABLE",
             layer="egress",
+            meta={"egress_state": "missing_ipv4_unconfirmed"},
         )
     return CheckResult(
         name="出口 IP 与地区",
@@ -2263,6 +2315,7 @@ def _derive_missing_ipv4_egress_check(
         id="egress_ip",
         reason_code="IPV4_UNAVAILABLE",
         layer="egress",
+        meta={"egress_state": "missing_ipv4_offline"},
     )
 
 
@@ -2271,6 +2324,7 @@ def _recompute_derived_egress_state(
     ipv4: str,
     country: str,
     target_services: Tuple[str, ...],
+    conflicts: Optional[List[str]] = None,
 ) -> None:
     """B04/C01/C03/D01/D05: 统一重新推导 egress_ip 与各端点的 critical 状态。"""
     egress_idx = next((i for i, c in enumerate(checks) if c.id == "egress_ip"), None)
@@ -2279,6 +2333,7 @@ def _recompute_derived_egress_state(
         checks.insert(0, CheckResult(
             name="出口 IP 与地区", id="egress_ip", status="unknown",
             summary="", details="缺少出口地区判定证据", reason_code="COUNTRY_UNKNOWN", layer="egress",
+            meta={"egress_state": "invalid_egress_evidence"},
         ))
         egress_idx = 0
     if egress_idx is None:
@@ -2295,6 +2350,7 @@ def _recompute_derived_egress_state(
                 id="egress_ip",
                 reason_code="COUNTRY_UNVERIFIED_HTTP",
                 layer="egress",
+                meta={"egress_state": "restricted_recompute_unverified"},
             ))
     else:
         c = checks[egress_idx]
@@ -2312,15 +2368,25 @@ def _recompute_derived_egress_state(
                 id="egress_ip",
                 reason_code="COUNTRY_UNKNOWN",
                 layer="egress",
+                meta={"egress_state": "country_unknown"},
             )
         elif country in RESTRICTED_COUNTRIES:
             # E01/F02/G02: 受限地区仅允许有效的 COUNTRY_RESTRICTED (fail/critical) 或标准 COUNTRY_UNVERIFIED_HTTP (warn/-15, 非 supplemental)
             if is_scorable_check(c) and c.status == "fail" and c.reason_code == "COUNTRY_RESTRICTED":
                 c.critical = True
+                c.meta = {"egress_state": "restricted"}
             elif is_scorable_check(c) and c.status == "warn" and c.reason_code == "COUNTRY_UNVERIFIED_HTTP":
                 c.penalty = 15
                 c.critical = False
                 c.layer = "egress"
+                existing_state = (c.meta or {}).get("egress_state")
+                c.meta = {
+                    "egress_state": (
+                        "restricted_recompute_unverified"
+                        if existing_state == "restricted_recompute_unverified"
+                        else "restricted_http_only"
+                    )
+                }
             else:
                 checks[egress_idx] = CheckResult(
                     name="出口 IP 与地区",
@@ -2332,6 +2398,7 @@ def _recompute_derived_egress_state(
                     id="egress_ip",
                     reason_code="COUNTRY_UNVERIFIED_HTTP",
                     layer="egress",
+                    meta={"egress_state": "restricted_recompute_unverified"},
                 )
         elif (
             not is_scorable_check(c)
@@ -2349,12 +2416,14 @@ def _recompute_derived_egress_state(
                 id="egress_ip",
                 reason_code="COUNTRY_UNKNOWN",
                 layer="egress",
+                meta={"egress_state": "invalid_egress_evidence"},
             )
         elif country not in PREFERRED_COUNTRIES:
             if c.status == "warn" and c.reason_code == "COUNTRY_UNLISTED":
                 c.penalty = 6
                 c.critical = False
                 c.layer = "egress"
+                c.meta = {"egress_state": "unlisted"}
             else:
                 checks[egress_idx] = CheckResult(
                     name="出口 IP 与地区",
@@ -2366,6 +2435,7 @@ def _recompute_derived_egress_state(
                     id="egress_ip",
                     reason_code="COUNTRY_UNLISTED",
                     layer="egress",
+                    meta={"egress_state": "unlisted"},
                 )
         elif c.reason_code == "COUNTRY_UNLISTED":
             checks[egress_idx] = CheckResult(
@@ -2378,9 +2448,12 @@ def _recompute_derived_egress_state(
                 id="egress_ip",
                 reason_code="COUNTRY_UNKNOWN",
                 layer="egress",
+                meta={"egress_state": "invalid_egress_evidence"},
             )
         else:
             c.critical = False
+            has_conflict = (c.reason_code == "IP_SOURCE_MISMATCH") or ("IP_SOURCE_MISMATCH" in (conflicts or ()))
+            c.meta = {"egress_state": "preferred_conflict" if has_conflict else "preferred"}
 
     # D05: 与 evaluate_service_probe 保持同一口径（非目标服务的 critical 由 policy 过滤，不改变原始字段语义）
     for c in checks:
@@ -2470,6 +2543,43 @@ def parse_recompute_input(data: Dict[str, Any]) -> Tuple[Report, List[CheckResul
             if not cleaned_timing:
                 cleaned_timing = None
 
+        raw_meta = item.get("meta")
+        cleaned_meta: Optional[Dict[str, Any]] = None
+        if raw_meta is not None:
+            if not isinstance(raw_meta, dict):
+                raise ValueError(f"checks[{idx}].meta 必须为对象")
+            cleaned_meta = {}
+            for mkey in ("http_status", "score", "reports"):
+                mval = raw_meta.get(mkey)
+                if mval is not None:
+                    if isinstance(mval, bool) or not isinstance(mval, int) or mval < 0:
+                        raise ValueError(f"checks[{idx}].meta.{mkey} 非法: {mval!r}")
+                    cleaned_meta[mkey] = mval
+            for mkey in (
+                "unconfigured", "missing_ipv4", "invalid_response", "api_error",
+                "region_denied", "incomplete_response", "partial_response", "unexpected_status",
+            ):
+                mval = raw_meta.get(mkey)
+                if mval is not None:
+                    if not isinstance(mval, bool):
+                        raise ValueError(f"checks[{idx}].meta.{mkey} 非法: {mval!r}")
+                    cleaned_meta[mkey] = mval
+            for mkey in ("error", "risk", "api_message", "invalid_url", "egress_state", "ipv6_state", "safari_state"):
+                mval = raw_meta.get(mkey)
+                if mval is not None:
+                    if not isinstance(mval, str):
+                        raise ValueError(f"checks[{idx}].meta.{mkey} 非法: {mval!r}")
+                    cleaned_str = mval.strip()
+                    if cleaned_str:
+                        cleaned_meta[mkey] = cleaned_str
+            if "flags" in raw_meta and raw_meta["flags"] is not None:
+                raw_flags = raw_meta["flags"]
+                if not isinstance(raw_flags, list) or any(not isinstance(f, str) for f in raw_flags):
+                    raise ValueError(f"checks[{idx}].meta.flags 非法: {raw_flags!r}")
+                cleaned_meta["flags"] = [f.strip() for f in raw_flags if f.strip()]
+            if not cleaned_meta:
+                cleaned_meta = None
+
         checks.append(CheckResult(
             name=_clean_str(item.get("name")),
             status=status,
@@ -2483,6 +2593,7 @@ def parse_recompute_input(data: Dict[str, Any]) -> Tuple[Report, List[CheckResul
             layer=_clean_str(item.get("layer")),
             client_mode=_clean_str(item.get("client_mode")),
             timing=cleaned_timing,
+            meta=cleaned_meta,
         ))
 
     conflicts: List[str] = []
@@ -2538,7 +2649,7 @@ def recompute_report_from_dict(
         ]
         target_services = tuple(inferred) if inferred else ALL_TARGET_SERVICES
 
-    _recompute_derived_egress_state(checks, report.ipv4, report.country, target_services)
+    _recompute_derived_egress_state(checks, report.ipv4, report.country, target_services, conflicts=conflicts)
     # F03: 可比的 IPv6 观测按地址重新推导。顶层字段不能解除取消或独立路径标记。
     # 若 ipv6 为空但残留冲突/失败的 ipv6_leak，归一化为 unknown / IPV6_UNVERIFIED
     v6_idx = next((i for i, c in enumerate(checks) if c.id == "ipv6_leak"), None)
@@ -2553,20 +2664,33 @@ def recompute_report_from_dict(
             checks[v6_idx] = recomputed_v6
         else:
             checks.append(recomputed_v6)
-    elif v6_idx is not None and is_scorable_check(checks[v6_idx]) and (
-        checks[v6_idx].status == "fail" or checks[v6_idx].reason_code == "IPV6_COUNTRY_MISMATCH"
-    ):
-        checks[v6_idx] = CheckResult(
-            name="IPv6 泄漏检测",
-            status="unknown",
-            summary="未提供 IPv6 地址，原有地区冲突记录无法验证",
-            details=checks[v6_idx].details,
-            penalty=0,
-            critical=False,
-            id="ipv6_leak",
-            reason_code="IPV6_UNVERIFIED",
-            layer="egress",
-        )
+    elif v6_idx is not None and is_scorable_check(checks[v6_idx]):
+        if checks[v6_idx].status == "fail" or checks[v6_idx].reason_code == "IPV6_COUNTRY_MISMATCH":
+            checks[v6_idx] = CheckResult(
+                name="IPv6 泄漏检测",
+                status="unknown",
+                summary="未提供 IPv6 地址，原有地区冲突记录无法验证",
+                details=checks[v6_idx].details,
+                penalty=0,
+                critical=False,
+                id="ipv6_leak",
+                reason_code="IPV6_UNVERIFIED",
+                layer="egress",
+                meta={"ipv6_state": "unverified_missing_ipv6"},
+            )
+        elif checks[v6_idx].status == "pass":
+            checks[v6_idx].meta = {"ipv6_state": "no_ipv6"}
+        elif checks[v6_idx].status in ("unknown", "warn"):
+            existing_state = (checks[v6_idx].meta or {}).get("ipv6_state")
+            if not (
+                checks[v6_idx].status == "unknown"
+                and checks[v6_idx].reason_code == "IPV6_UNVERIFIED"
+                and existing_state == "unverified_missing_ipv6"
+            ):
+                checks[v6_idx].meta = {"ipv6_state": "unverified_probe"}
+        elif checks[v6_idx].meta and "ipv6_state" in checks[v6_idx].meta:
+            cleaned = {k: v for k, v in checks[v6_idx].meta.items() if k != "ipv6_state"}
+            checks[v6_idx].meta = cleaned or None
     assessment_checks = [_normalize_auxiliary_detector(c) for c in checks]
     checks_by_id = {c.id: c for c in assessment_checks if c.id}
     egress_check = checks_by_id.get("egress_ip")

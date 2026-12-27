@@ -10,7 +10,7 @@
 - **内置 Safari 内核探测**：使用临时 `WKWebView`（`.nonPersistent()`）对 `claude.ai` 做只读探测，**与 `curl` 证据并存保留**（新增 `claude_web_safari` 检测项，不覆盖 `claude_api` 自身的 `warn`/`fail` 状态）。*注：自定义代理在 macOS 14+ 下通过 `ProxyConfiguration` 支持 `http` / `socks5`（含账密）。Safari 探测也接受 `socks5h`，按 `socks5` 配置处理，不保证与 curl 的 DNS 解析行为一致。`https://` 自定义代理暂不支持 WKWebView TLS 配置，会显式写入 `skip` 记录（仅保留 CLI 检测结果）。macOS 13 下若设置自定义代理则跳过 `WKWebView` 探测，未设置自定义代理时仍会执行。*
 - **默认折叠检测详情**（固定窗口尺寸不跳动），展开可查看 AbuseIPDB / Scamalytics / IPQS 与全部 8 个 AI 端点明细
 - **出口漂移提醒 + 历史持久化**：仅在相同 `scoringVersion`、`proxyMode` 与无凭据 `proxyIdentity` 的最近 5 条记录间对比（避免跨网络/跨评分版本/跨自定义代理混算）；仅在成功获取 IPv4 时写入 `~/Library/Application Support/IPPurityBar/history.json`（保留 30 天 / 最多 100 条，弹窗内展示最近 20 条，重装不丢失）
-- **多语言与外观主题**：支持 **跟随系统 / 中文 / English** 与 **跟随系统 / 明亮 / 暗黑**，实时切换无需重启（*注：英文模式目前覆盖 App 界面外壳、按钮、标签与漂移提醒，底层检测摘要及 CLI JSON 保持中文*）
+- **多语言与外观主题**：支持 **跟随系统 / 中文 / English** 与 **跟随系统 / 明亮 / 暗黑**，实时切换无需重启（App 界面、顶栏结论胶囊、2×2 Agent 卡片、全部检测明细与错误提示均随语言即时切换，底层 CLI JSON 保持向后兼容）
 - 一键复制当前 IP、底部固定快捷补检链接（`ping0.cc` / `Scamalytics` / `AbuseIPDB` / `BrowserLeaks`）
 - 独立「设置」页：定时刷新（手动 / 5m / 15m / 30m）、代理地址、仓库目录，以及可选 **AbuseIPDB / Scamalytics / IPQS** Key（合并为单条记录存入系统钥匙串，优先级高于 `.env`；内置模式下自动尝试读取 `~/.config/ip-purity-check/.env`）
 - 打包时已**内置零依赖 Python 模块**，拖入 `/Applications` 即可开箱即用
