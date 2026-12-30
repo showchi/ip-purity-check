@@ -34,9 +34,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>local.ip-purity-check.bar</string>
   <key>CFBundleVersion</key>
-  <string>0.2.7</string>
+  <string>0.3.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.7</string>
+  <string>0.3.0</string>
   <key>CFBundleExecutable</key>
   <string>IPPurityBar</string>
   <key>CFBundleIconFile</key>
