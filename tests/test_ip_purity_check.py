@@ -51,11 +51,12 @@ class TestClassificationAndScoring(unittest.TestCase):
         self.assertEqual(res_401.penalty, 0)
         self.assertIn("未带 Key 属正常", res_401.summary)
 
-        res_404 = ipc.evaluate_service_probe(probe, ipc.HttpResponse(ok=True, status=404, latency_ms=300))
+        # V2 兼容路径保留原来的宽泛状态码契约，V3 按端点校验。
+        res_404 = ipc.evaluate_service_probe(probe, ipc.HttpResponse(ok=True, status=404, latency_ms=300), schema_version=2)
         self.assertEqual(res_404.status, "pass")
         self.assertIn("根路径无内容属正常", res_404.summary)
 
-        res_405 = ipc.evaluate_service_probe(probe, ipc.HttpResponse(ok=True, status=405, latency_ms=320))
+        res_405 = ipc.evaluate_service_probe(probe, ipc.HttpResponse(ok=True, status=405, latency_ms=320), schema_version=2)
         self.assertEqual(res_405.status, "pass")
         self.assertIn("GET 探测属正常", res_405.summary)
 
@@ -198,7 +199,7 @@ class TestClassificationAndScoring(unittest.TestCase):
         mock_ipqs.return_value = ipc.CheckResult("IPQualityScore 欺诈分", "skip", "未配置", id="ipqs", layer="reputation")
         mock_http.return_value = ipc.HttpResponse(ok=True, status=200, latency_ms=220)
 
-        report = ipc.run_all_checks("http://127.0.0.1:7890", "cli (--proxy)", False, 5.0)
+        report = ipc.run_all_checks("http://127.0.0.1:7890", "cli (--proxy)", False, 5.0, schema_version=2)
         self.assertEqual(report.schema_version, 2)
         self.assertEqual(report.scoring_version, "2.1")
         self.assertEqual(report.assessment_mode, "enriched")
@@ -628,9 +629,10 @@ class TestScoringV2(unittest.TestCase):
         for d in (clean, hosting, hosting_plus_rep, hosting_plus_two):
             self.assertTrue(0 <= d.score <= 100)
 
+    @patch("ip_purity_check.cli.read_macos_system_proxy", return_value=ipc.SystemProxyConfig())
     @patch("ip_purity_check.cli.load_local_env")
     @patch("ip_purity_check.cli.run_all_checks")
-    def test_cli_exit_code_3_for_unknown(self, mock_run, mock_env) -> None:
+    def test_cli_exit_code_3_for_unknown(self, mock_run, mock_env, _mock_sys_proxy) -> None:
         mock_run.return_value = ipc.Report(
             proxy_used="none", proxy_source="system/TUN",
             score=None, verdict="UNKNOWN", verdict_label="证据不足",
@@ -948,7 +950,8 @@ class TestAuditRegressionsV2(unittest.TestCase):
     ) -> None:
         mock_v4.return_value = self._clean_v4()
         mock_v6.return_value = ("2001:db8::1", "US")
-        mock_abuse.return_value = ipc.CheckResult("Abuse", "pass", "ok", id="abuseipdb", layer="reputation")
+        mock_abuse.return_value = ipc.CheckResult("Abuse", "pass", "ok", id="abuseipdb", layer="reputation",
+                                                  meta={"score": 0, "reports": 0})
         mock_scam.return_value = ipc.CheckResult("Scam", "skip", "skip", id="scamalytics", layer="reputation")
         mock_ipqs.return_value = ipc.CheckResult("IPQS", "skip", "skip", id="ipqs", layer="reputation")
         mock_http.return_value = ipc.HttpResponse(ok=True, status=200, latency_ms=100)
@@ -2114,7 +2117,9 @@ class TestAuditRound15Regressions(unittest.TestCase):
                                             body='{"ip":"192.0.2.10","country":"US","org":"ISP"}')
 
                 with self.subTest(body=body, ok=ok), patch.dict(os.environ, {}, clear=True), \
-                        patch.object(ipc, "load_local_env"), patch.object(ipc, "http_get", side_effect=fake_http), \
+                        patch.object(ipc, "load_local_env"), \
+                        patch.object(ipc, "read_macos_system_proxy", return_value=ipc.SystemProxyConfig()), \
+                        patch.object(ipc, "http_get", side_effect=fake_http), \
                         patch("sys.stdout", new_callable=io.StringIO) as output:
                     code = ipc.main(["--json", "--services", "codex"])
                     report = json.loads(output.getvalue())
@@ -2201,9 +2206,11 @@ class TestAuditRound16Regressions(unittest.TestCase):
                                         body='{"ip":"192.0.2.10","country":"US","org":"ISP"}')
 
             with self.subTest(body=body), patch.dict(os.environ, {}, clear=True), \
-                    patch.object(ipc, "load_local_env"), patch.object(ipc, "http_get", side_effect=fake_http), \
+                    patch.object(ipc, "load_local_env"), \
+                    patch.object(ipc, "read_macos_system_proxy", return_value=ipc.SystemProxyConfig()), \
+                    patch.object(ipc, "http_get", side_effect=fake_http), \
                     patch("sys.stdout", new_callable=io.StringIO) as output:
-                code = ipc.main(["--json", "--services", "codex"])
+                code = ipc.main(["--json", "--services", "codex", "--schema-version", "2"])
                 report = json.loads(output.getvalue())
                 check = next(item for item in report["checks"] if item["id"] == "openai_api")
                 self.assertEqual((check["status"], check["reason_code"]),
@@ -2621,7 +2628,7 @@ class TestAuditRound22Regressions(unittest.TestCase):
         with patch.object(ipc, "fetch_ipv4_info", return_value=v4), \
                 patch.object(ipc, "fetch_ipv6_info", return_value=("", "")), \
                 patch.object(ipc, "http_get", side_effect=response) as http:
-            report = ipc.run_all_checks("", "direct", True, 1, ("antigravity",))
+            report = ipc.run_all_checks("", "direct", True, 1, ("antigravity",), schema_version=2)
             self.assertEqual(http.call_count, len(ipc.SERVICE_PROBES))
             self.assertEqual(ipc.recompute_report_from_dict(asdict(report)), report)
             return report
@@ -2902,8 +2909,8 @@ class TestAuditRound24Regressions(unittest.TestCase):
         with patch.object(ipc, "fetch_ipv4_info", return_value=v4), \
                 patch.object(ipc, "fetch_ipv6_info", return_value=("", "")), \
                 patch.object(ipc, "http_get", side_effect=fake_http):
-            ag_only = ipc.run_all_checks("", "direct", True, 1, ("antigravity",))
-            both = ipc.run_all_checks("", "direct", True, 1, ("gemini", "antigravity"))
+            ag_only = ipc.run_all_checks("", "direct", True, 1, ("antigravity",), schema_version=2)
+            both = ipc.run_all_checks("", "direct", True, 1, ("gemini", "antigravity"), schema_version=2)
 
         # 仅选 antigravity 时，google_oauth 受阻必须反映在服务卡片与总评中
         ag_card = next(s for s in ag_only.services if s.id == "antigravity")

@@ -54,6 +54,29 @@ def safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+IP_SOURCES = {"ipinfo.io": "https", "ipwho.is": "https", "ip-api.com": "http", "api.ipify.org": "https"}
+
+
+def validated_sources(raw: Any) -> List[Dict[str, str]]:
+    """信任等级取自固定查询路径，不接受重算输入自行声明 HTTPS。"""
+    if not isinstance(raw, list) or not 1 <= len(raw) <= len(IP_SOURCES):
+        raise ValueError("ip_sources 必须是非空的出口来源数组")
+    sources = []
+    seen = set()
+    for row in raw:
+        if not isinstance(row, dict):
+            raise ValueError("ip_sources 来源格式错误")
+        source = clean_str(row.get("source"))
+        ip = parse_valid_ip(row.get("ipv4"), 4)
+        country = normalize_country_code(row.get("country"))
+        if (source not in IP_SOURCES or source in seen or not ip
+                or (not country and row.get("country") != "") or (source == "api.ipify.org" and country)):
+            raise ValueError("ip_sources 出口来源、地址或地区无效")
+        seen.add(source)
+        sources.append({"source": source, "ipv4": ip, "country": country})
+    return sources
+
+
 def merge_ipv4_observation(
     info: Dict[str, Any],
     source: str,
@@ -68,6 +91,8 @@ def merge_ipv4_observation(
         errors.append(f"{source}: invalid or empty IPv4")
         return
 
+    obs_country = normalize_country_code(obs.get("country"))
+    info.setdefault("ip_sources", []).append({"source": source, "ipv4": obs_ip, "country": obs_country})
     current_ip = info["ip"]
     if not current_ip:
         info["ip"] = obs_ip
@@ -78,7 +103,6 @@ def merge_ipv4_observation(
             conflicts.append("IP_SOURCE_MISMATCH")
         return
 
-    obs_country = normalize_country_code(obs.get("country"))
     if obs_country:
         is_https = source_scheme.lower() == "https"
         if not info["country"]:

@@ -76,8 +76,14 @@ enum CheckLocalization {
     // MARK: - Check Summary
 
     static func localizedSummary(for item: CheckItem, in report: PurityReport, l10n: L10n) -> String {
-        guard l10n.en else { return item.summary }
         let cid = item.checkId ?? legacyNameToId[item.name] ?? ""
+        if report.isV3 {
+            if cid == "ip_type" { return l10n.ipTypeSignal(report.ipType) }
+            if cid == "ipv6_leak", resolveIPv6State(item, report: report) == "no_ipv6" {
+                return l10n.ipv6Label(report)
+            }
+        }
+        guard l10n.en else { return item.summary }
         switch cid {
         case "egress_ip":
             return localizeEgressSummary(item, report: report)
@@ -86,16 +92,18 @@ enum CheckLocalization {
         case "ipv6_leak":
             return localizeIPv6Summary(item, report: report)
         case "abuseipdb":
-            return localizeAbuseIPDBSummary(item)
+            return localizeAbuseIPDBSummary(item, isV3: report.isV3)
         case "scamalytics":
-            return localizeScamalyticsSummary(item)
+            return localizeScamalyticsSummary(item, isV3: report.isV3)
         case "ipqs":
-            return localizeIPQSSummary(item)
+            return localizeIPQSSummary(item, isV3: report.isV3)
         case "claude_web_safari":
             return localizeSafariSummary(item)
         case "openai_web", "openai_api", "claude_web", "claude_api",
              "google_gemini_api", "google_oauth", "antigravity_api", "antigravity_daily":
-            return localizeServiceProbeSummary(item, checkId: cid)
+            let gateway = ["antigravity_api", "antigravity_daily"].contains(cid)
+                || (report.isV3 && cid == "google_gemini_api")
+            return localizeServiceProbeSummary(item, gateway: gateway)
         default:
             return item.summary
         }
@@ -192,6 +200,8 @@ enum CheckLocalization {
         case "rate_limited": return l10n.en ? "\(scope) limit" : "\(scope) 限流"
         case "service_unavailable": return l10n.en ? "\(scope) error" : "\(scope) 服务异常"
         case "slow": return l10n.en ? "\(scope) slow" : "\(scope) 响应偏慢"
+        case "unexpected_status": return l10n.en ? "\(scope) unexpected HTTP response" : "\(scope) 状态码异常"
+        case "warm_failed": return l10n.en ? "\(scope) warm probe failed" : "\(scope) 热连探测失败"
         case "offline": return l10n.en ? "\(scope) offline" : "\(scope) 本地网络离线"
         case "warning": return l10n.en ? "\(scope) warn" : "\(scope) 异常"
         default: return nil
@@ -281,6 +291,16 @@ enum CheckLocalization {
             return item.summary
         }
         switch state {
+        case "verified":
+            return "\(prefix)Egress location verified"
+        case "unverified":
+            return "\(prefix)Egress location unverified"
+        case "conflict":
+            return "\(prefix)Egress sources conflict"
+        case "address_conflict":
+            return "\(prefix)Different IPv4 addresses observed"
+        case "geo_disagreement":
+            return "\(report.ipv4) · \(report.locationSummary) · Same IP, different locations"
         case "preferred":
             return "\(prefix)Major supported region"
         case "preferred_conflict":
@@ -353,12 +373,17 @@ enum CheckLocalization {
             return "No IPv6 egress detected (no IPv6 leak risk)"
         case "unverified_probe":
             return "IPv6 probe failed or unavailable; leak status unverified"
+        case "unverified_location":
+            return "IPv4 location uncertain. IPv6 region match unverified."
         case "unverified_no_country":
             return "IPv6 egress detected, but region unavailable; consistency unverified"
         case "unverified_missing_ipv6":
             return "No IPv6 address provided; prior region mismatch unverified"
         case "mismatch":
-            return "IPv6 region differs from IPv4 (IPv4: \(report.country), IPv6: \(report.ipv6Country))"
+            let ipv4Region = (report.targetServices.first?.regionPolicy?.candidates).flatMap {
+                $0.count > 1 ? $0.joined(separator: " / ") : nil
+            } ?? report.country
+            return "IPv6 region differs from IPv4 (IPv4: \(ipv4Region), IPv6: \(report.ipv6Country))"
         case "match":
             return report.ipv6Country.isEmpty
                 ? "IPv6 matches IPv4 region"
@@ -396,7 +421,7 @@ enum CheckLocalization {
         return nil
     }
 
-    private static func localizeAbuseIPDBSummary(_ item: CheckItem) -> String {
+    private static func localizeAbuseIPDBSummary(_ item: CheckItem, isV3: Bool) -> String {
         if let common = localizeCommonReputationError(
             item,
             unconfiguredMessage: "ABUSEIPDB_API_KEY not configured (web lookup link provided)",
@@ -406,6 +431,12 @@ enum CheckLocalization {
         }
         if let score = item.meta?.score, let reports = item.meta?.reports {
             let reportWord = reports == 1 ? "report" : "reports"
+            if isV3 && reports == 0 && item.status == "pass" {
+                return "No reports in the last 90 days (confidence \(score))"
+            }
+            if isV3 && reports > 0 && item.status != "fail" {
+                return "Prior reports (confidence \(score), \(reports) \(reportWord))"
+            }
             switch item.status {
             case "fail": return "High risk (confidence \(score), \(reports) \(reportWord))"
             case "warn": return "Moderate history (confidence \(score), \(reports) \(reportWord))"
@@ -415,7 +446,7 @@ enum CheckLocalization {
         return fallbackReputationSummary(item)
     }
 
-    private static func localizeScamalyticsSummary(_ item: CheckItem) -> String {
+    private static func localizeScamalyticsSummary(_ item: CheckItem, isV3: Bool) -> String {
         if item.meta?.invalidURL == "non_https" {
             return "SCAMALYTICS_API_URL must use https://"
         }
@@ -438,7 +469,7 @@ enum CheckLocalization {
                 return "High risk (score \(score)/100\(riskSuffix))"
             }
             if item.status == "warn" {
-                let label = (item.penalty ?? 0) >= 12 ? "Elevated risk" : "Moderate risk"
+                let label = isV3 ? "Risk signal" : ((item.penalty ?? 0) >= 12 ? "Elevated risk" : "Moderate risk")
                 return "\(label) (score \(score)/100\(riskSuffix))"
             }
             return "Low risk (score \(score)/100\(riskSuffix))"
@@ -446,7 +477,7 @@ enum CheckLocalization {
         return fallbackReputationSummary(item)
     }
 
-    private static func localizeIPQSSummary(_ item: CheckItem) -> String {
+    private static func localizeIPQSSummary(_ item: CheckItem, isV3: Bool) -> String {
         if let common = localizeCommonReputationError(
             item,
             unconfiguredMessage: "IPQS_API_KEY not configured (Scamalytics link provided)"
@@ -466,7 +497,7 @@ enum CheckLocalization {
                 return "High risk (score \(score)/100, flags: \(flagText))"
             }
             if item.status == "warn" {
-                let label = (item.penalty ?? 0) >= 12 ? "Elevated risk" : "Moderate risk / proxy signals"
+                let label = isV3 ? "Risk signal" : ((item.penalty ?? 0) >= 12 ? "Elevated risk" : "Moderate risk / proxy signals")
                 return "\(label) (score \(score)/100, flags: \(flagText))"
             }
             return "Low risk (score \(score)/100, flags: \(flagText))"
@@ -489,7 +520,7 @@ enum CheckLocalization {
         }
     }
 
-    private static func localizeServiceProbeSummary(_ item: CheckItem, checkId: String) -> String {
+    private static func localizeServiceProbeSummary(_ item: CheckItem, gateway: Bool) -> String {
         let meta = item.meta
         let reason = item.reasonCode ?? ""
         let ms = item.latencyMs ?? item.extractedLatencyMs
@@ -562,7 +593,7 @@ enum CheckLocalization {
         }
 
         if item.status == "pass" || reason == "SLOW_RESPONSE" {
-            let statusDesc = reachableStatusDescription(code: code, checkId: checkId)
+            let statusDesc = reachableStatusDescription(code: code, gateway: gateway)
             let parts = [statusDesc, msSuffix].compactMap { $0 }
             if !parts.isEmpty {
                 return "Reachable (\(parts.joined(separator: ", ")))"
@@ -573,13 +604,13 @@ enum CheckLocalization {
         return item.summary
     }
 
-    private static func reachableStatusDescription(code: Int?, checkId: String) -> String? {
+    private static func reachableStatusDescription(code: Int?, gateway: Bool) -> String? {
         guard let code else { return nil }
         switch code {
         case 400: return "HTTP 400, missing params expected"
         case 401: return "HTTP 401, unauthenticated expected"
         case 404:
-            return (checkId == "antigravity_api" || checkId == "antigravity_daily")
+            return gateway
                 ? "HTTP 404, gateway reachable only"
                 : "HTTP 404, empty root expected"
         case 405: return "HTTP 405, GET expected"
@@ -597,7 +628,7 @@ enum CheckLocalization {
         case "WEB_TIMEOUT": return "timeout"
         case "PROXY_AUTH_REQUIRED": return "proxy_auth"
         case "WEB_CHALLENGE": return "challenge"
-        case "WEB_ACCESS_DENIED": return "region_denied"
+        case "WEB_ACCESS_DENIED": return item.meta?.regionDenied == true ? "region_denied" : "access_denied"
         case "SERVICE_RATE_LIMITED": return "rate_limited"
         case "SERVICE_UNAVAILABLE": return "service_unavailable"
         case "SLOW_RESPONSE": return "slow"
@@ -631,7 +662,9 @@ enum CheckLocalization {
         case "challenge":
             return "Verification challenge triggered\(msPart) [Safari]"
         case "region_denied":
-            return "Blocked by region or policy\(msPart) [Safari]"
+            return item.meta?.regionDenied == true ? "Region denied\(msPart) [Safari]" : "Blocked by region or policy\(msPart) [Safari]"
+        case "access_denied":
+            return "Access denied\(msPart) [Safari]"
         case "json_invalid":
             return "Incomplete or invalid JSON response\(msPart) [Safari]"
         case "rate_limited":

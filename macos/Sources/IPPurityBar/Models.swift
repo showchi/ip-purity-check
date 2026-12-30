@@ -28,16 +28,79 @@ struct DimensionScore: Codable {
     }
 }
 
+struct IPRisk: Codable, Equatable {
+    let level: String
+    let score: Int?
+    let evidenceLevel: String
+    let reasonCodes: [String]
+    let providersTotal: Int
+    var observation: String?
+    var networkTypes: [String: String]?
+    var sharing: String?
+
+    enum CodingKeys: String, CodingKey {
+        case level, score, observation, sharing
+        case networkTypes = "network_types"
+        case evidenceLevel = "evidence_level"
+        case reasonCodes = "reason_codes"
+        case providersTotal = "providers_total"
+    }
+}
+
+struct RegionPolicy: Codable, Equatable {
+    let status: String
+    let source: String
+    let checkedAt: String
+    let basis: String
+    var candidates: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case status, source, basis, candidates
+        case checkedAt = "checked_at"
+    }
+}
+
+struct ServiceSpeed: Codable, Equatable {
+    let score: Int?
+    let metric: String
+    let coldMs: Int?
+    let warmMs: Int?
+    let evidenceLevel: String
+    let reasonCodes: [String]
+    var coldTier: String?
+    var warmTier: String?
+
+    enum CodingKeys: String, CodingKey {
+        case score, metric
+        case coldMs = "cold_ms"
+        case warmMs = "warm_ms"
+        case coldTier = "cold_tier"
+        case warmTier = "warm_tier"
+        case evidenceLevel = "evidence_level"
+        case reasonCodes = "reason_codes"
+    }
+}
+
 struct ServiceReport: Codable, Identifiable {
     let id: String
     let title: String
-    let status: String
-    let layer: String
+    var status: String
+    var layer: String
     let latencyMs: Int?
-    let reasonCodes: [String]
-    let detail: String
-    let detailCodes: [String]?
+    var reasonCodes: [String]
+    var detail: String
+    var detailCodes: [String]?
     let target: Bool
+    let apiStatus: String?
+    let evidenceLevel: String?
+    let regionPolicy: RegionPolicy?
+    var advice: String?
+    let speed: ServiceSpeed?
+    var probeScope: String?
+    var expectedResponse: Bool?
+
+    var reached: Bool { expectedResponse ?? (apiStatus == "pass") }
+    var gatewayOnly: Bool { probeScope.map { $0 == "gateway" } ?? ["gemini", "antigravity"].contains(id) }
 
     enum CodingKeys: String, CodingKey {
         case id, title, status, layer
@@ -46,6 +109,12 @@ struct ServiceReport: Codable, Identifiable {
         case detail
         case detailCodes = "detail_codes"
         case target
+        case apiStatus = "api_status"
+        case probeScope = "probe_scope"
+        case expectedResponse = "expected_response"
+        case evidenceLevel = "evidence_level"
+        case regionPolicy = "region_policy"
+        case advice, speed
     }
 
     init(
@@ -57,7 +126,12 @@ struct ServiceReport: Codable, Identifiable {
         reasonCodes: [String],
         detail: String,
         detailCodes: [String]? = nil,
-        target: Bool
+        target: Bool,
+        apiStatus: String? = nil,
+        evidenceLevel: String? = nil,
+        regionPolicy: RegionPolicy? = nil,
+        advice: String? = nil,
+        speed: ServiceSpeed? = nil
     ) {
         self.id = id
         self.title = title
@@ -68,6 +142,11 @@ struct ServiceReport: Codable, Identifiable {
         self.detail = detail
         self.detailCodes = detailCodes
         self.target = target
+        self.apiStatus = apiStatus
+        self.evidenceLevel = evidenceLevel
+        self.regionPolicy = regionPolicy
+        self.advice = advice
+        self.speed = speed
     }
 }
 
@@ -85,6 +164,34 @@ struct CoverageInfo: Codable {
         case reputationConfigured = "reputation_configured"
         case reputationSucceeded = "reputation_succeeded"
     }
+}
+
+struct ClientCheck: Codable, Equatable {
+    let status: String
+    let elapsedMs: Int
+    enum CodingKeys: String, CodingKey {
+        case status
+        case elapsedMs = "elapsed_ms"
+    }
+}
+
+struct SpurObservation: Codable, Equatable {
+    let status: String
+    let ipv4: String
+    let clientCount: Int?
+    let networkType: String?
+    let anonymousTunnel: Bool?
+    enum CodingKeys: String, CodingKey {
+        case status, ipv4
+        case clientCount = "client_count"
+        case networkType = "network_type"
+        case anonymousTunnel = "anonymous_tunnel"
+    }
+}
+
+struct UsageAdvice: Codable, Equatable {
+    let code: String
+    let targets: [String]
 }
 
 struct PurityReport: Codable {
@@ -105,16 +212,20 @@ struct PurityReport: Codable {
     let ipv6: String
     let ipv6Country: String
     let score: Int?
-    let verdict: String
-    let verdictLabel: String
-    let reasonCodes: [String]?
+    var verdict: String
+    var verdictLabel: String
+    var reasonCodes: [String]?
     let dimensions: [String: DimensionScore]?
-    let services: [ServiceReport]?
+    var services: [ServiceReport]?
     let coverage: CoverageInfo?
-    let checks: [CheckItem]
-    let recommendations: [String]
+    var checks: [CheckItem]
+    var recommendations: [String]
     let manualLinks: [ManualLink]
     let elapsedMs: Int
+    var risk: IPRisk?
+    var clientChecks: [String: ClientCheck]?
+    var spur: SpurObservation?
+    var usage: [String: UsageAdvice]?
 
     enum CodingKeys: String, CodingKey {
         case proxyUsed = "proxy_used"
@@ -129,18 +240,35 @@ struct PurityReport: Codable {
         case score, verdict
         case verdictLabel = "verdict_label"
         case reasonCodes = "reason_codes"
-        case dimensions, services, coverage
+        case dimensions, services, coverage, risk, spur, usage
+        case clientChecks = "client_checks"
         case checks, recommendations
         case manualLinks = "manual_links"
         case elapsedMs = "elapsed_ms"
     }
 
-    var primaryChecks: [CheckItem] { checks.filter { $0.layer != "supplemental" } }
+    var isV3: Bool { schemaVersion == 3 }
+    var supportsEgressHistory: Bool { isV3 && scoringVersion != "3.0" }
+    var targetServices: [ServiceReport] { (services ?? []).filter(\.target) }
+    var apiPassCount: Int { targetServices.filter { $0.apiStatus == "pass" }.count }
+    var apiPassSummary: String { "\(apiPassCount)/\(targetServices.count)" }
+    var probeSummary: String { "\(targetServices.filter(\.reached).count)/\(targetServices.count)" }
+    var primaryChecks: [CheckItem] {
+        guard isV3 else { return checks.filter { $0.layer != "supplemental" } }
+        let targets = Set(targetServices.map(\.id))
+        return checks.filter { check in
+            let ids = CheckClassification.serviceIds(for: check)
+            return check.isComparable && (ids.isEmpty || !targets.isDisjoint(with: ids))
+        }
+    }
     var supplementalChecks: [CheckItem] { checks.filter { $0.layer == "supplemental" } }
-    var speedTier: SpeedTier? { SpeedTier.from(networkScore: dimensions?["network"]?.score) }
+    var speedTier: SpeedTier? { isV3 ? nil : SpeedTier.from(networkScore: dimensions?["network"]?.score) }
 
     var locationSummary: String {
-        [country, city].filter { !$0.isEmpty }.joined(separator: " ")
+        if let regions = targetServices.first?.regionPolicy?.candidates, regions.count > 1 {
+            return regions.joined(separator: " / ")
+        }
+        return [country, city].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     var providerSummary: String {
@@ -150,8 +278,8 @@ struct PurityReport: Codable {
 
     /// 优先使用 Python v2 统一输出的 services；旧版 v1 报告自动回退本地推导
     func agentStatuses(l10n: L10n) -> [AgentServiceStatus] {
-        if let v2Services = services, !v2Services.isEmpty {
-            return v2Services.map { svc in
+        if isV3 || services?.isEmpty == false {
+            return (isV3 ? targetServices : (services ?? [])).map { svc in
                 let detail = CheckLocalization.localizedServiceDetail(for: svc, l10n: l10n)
                 return AgentServiceStatus(id: svc.id, title: svc.title, status: svc.status, detail: detail)
             }
@@ -266,6 +394,9 @@ struct ProbeTiming: Codable, Equatable {
     let warmTtfbMs: Int?
     let warmMs: Int?
     let reused: Bool?
+    var warmHTTPStatus: Int?
+    var warmExitCode: Int?
+    var warmReasonCode: String?
 
     enum CodingKeys: String, CodingKey {
         case connectMs = "connect_ms"
@@ -275,26 +406,45 @@ struct ProbeTiming: Codable, Equatable {
         case warmTtfbMs = "warm_ttfb_ms"
         case warmMs = "warm_ms"
         case reused
+        case warmHTTPStatus = "warm_http_status"
+        case warmExitCode = "warm_exit_code"
+        case warmReasonCode = "warm_reason_code"
     }
 
     /// 仅当第二次请求实际复用了 TCP/TLS 连接时返回热连接 TTFB（或热总耗时）。
     var effectiveWarmMs: Int? {
-        guard reused == true else { return nil }
+        guard reused == true, (warmExitCode ?? 0) == 0, (warmReasonCode ?? "").isEmpty else { return nil }
         if let ttfb = warmTtfbMs, ttfb >= 0 { return ttfb }
         if let total = warmMs, total >= 0 { return total }
         return nil
     }
 
-    func compactSummary(l10n: L10n) -> String? {
+    func compactSummary(l10n: L10n, diagnosticsOnly: Bool = false) -> String? {
         var parts: [String] = []
         if let c = connectMs, c >= 0 { parts.append("TCP \(c)ms") }
         if let t = tlsMs, t >= 0 { parts.append("TLS \(t)ms") }
         if let ttfb = ttfbMs, ttfb >= 0 { parts.append("TTFB \(ttfb)ms") }
-        if let warm = effectiveWarmMs {
+        if diagnosticsOnly {
+            if let code = warmHTTPStatus, code > 0 {
+                parts.append(l10n.en ? "Warm HTTP \(code)" : "热连 HTTP \(code)")
+            }
+            if let code = warmExitCode, code != 0 {
+                parts.append(l10n.en ? "Warm curl error \(code)" : "热连 curl 错误 \(code)")
+            }
+            if let reason = warmReasonCode, !reason.isEmpty {
+                parts.append(l10n.warmFailure(reason))
+            }
+        } else if let warm = effectiveWarmMs {
             parts.append(l10n.warmLatencyLabel(warm))
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
+}
+
+struct IPSource: Codable, Equatable {
+    let source: String
+    let ipv4: String
+    let country: String
 }
 
 struct CheckMeta: Codable, Equatable {
@@ -317,6 +467,15 @@ struct CheckMeta: Codable, Equatable {
     let ipv6State: String?
     let safariState: String?
     let flags: [String]?
+    let cached: Bool?
+    let observedAt: Int?
+    let countryTrusted: Bool?
+    let sourceConflict: Bool?
+    var ipSources: [IPSource]?
+    var ipTrusted: Bool?
+    var networkType: String?
+    var sharedConnection: Bool?
+    var isTor: Bool?
 
     enum CodingKeys: String, CodingKey {
         case httpStatus = "http_status"
@@ -334,7 +493,15 @@ struct CheckMeta: Codable, Equatable {
         case egressState = "egress_state"
         case ipv6State = "ipv6_state"
         case safariState = "safari_state"
-        case flags
+        case flags, cached
+        case observedAt = "observed_at"
+        case countryTrusted = "country_trusted"
+        case sourceConflict = "source_conflict"
+        case ipSources = "ip_sources"
+        case ipTrusted = "ip_trusted"
+        case networkType = "network_type"
+        case sharedConnection = "shared_connection"
+        case isTor = "is_tor"
     }
 
     init(
@@ -356,7 +523,11 @@ struct CheckMeta: Codable, Equatable {
         egressState: String? = nil,
         ipv6State: String? = nil,
         safariState: String? = nil,
-        flags: [String]? = nil
+        flags: [String]? = nil,
+        cached: Bool? = nil,
+        observedAt: Int? = nil,
+        countryTrusted: Bool? = nil,
+        sourceConflict: Bool? = nil
     ) {
         self.httpStatus = httpStatus
         self.score = score
@@ -377,6 +548,10 @@ struct CheckMeta: Codable, Equatable {
         self.ipv6State = ipv6State
         self.safariState = safariState
         self.flags = flags
+        self.cached = cached
+        self.observedAt = observedAt
+        self.countryTrusted = countryTrusted
+        self.sourceConflict = sourceConflict
     }
 
     var isEmpty: Bool {
@@ -386,6 +561,9 @@ struct CheckMeta: Codable, Equatable {
             && unexpectedStatus == nil && error == nil && risk == nil && apiMessage == nil
             && invalidURL == nil && egressState == nil && ipv6State == nil
             && safariState == nil && flags == nil
+            && cached == nil && observedAt == nil && countryTrusted == nil && sourceConflict == nil
+            && ipSources == nil && ipTrusted == nil
+            && networkType == nil && sharedConnection == nil && isTor == nil
     }
 }
 
@@ -451,11 +629,11 @@ struct CheckItem: Codable, Identifiable {
         return "\(name)-\(summary)"
     }
 
-    fileprivate var isComparable: Bool {
+    var isComparable: Bool {
         layer != "supplemental" && reasonCode != "PROBE_CANCELLED"
     }
 
-    fileprivate var hasEndpointEvidence: Bool {
+    var hasEndpointEvidence: Bool {
         isComparable && ["pass", "warn", "fail"].contains(status) && layer != "detector"
             && !["NETWORK_OFFLINE", "PROXY_AUTH_REQUIRED", "CLIENT_UNAVAILABLE", "PROXY_UNSUPPORTED"].contains(reasonCode ?? "")
     }
@@ -499,6 +677,12 @@ struct HistorySnapshot: Codable, Identifiable {
     let scoringVersion: String?
     let proxyMode: String?
     let proxyIdentity: String?
+    let endpointSamples: [EndpointSample]?
+    let addressVerified: Bool?
+    let locationVerified: Bool?
+    var proxyBypassDigest: String?
+    var proxyAccountDigest: String?
+    var geoCandidates: [String]?
 
     init(
         id: UUID = UUID(),
@@ -510,7 +694,10 @@ struct HistorySnapshot: Codable, Identifiable {
         verdict: String,
         scoringVersion: String? = nil,
         proxyMode: String? = nil,
-        proxyIdentity: String? = nil
+        proxyIdentity: String? = nil,
+        endpointSamples: [EndpointSample]? = nil,
+        addressVerified: Bool? = nil,
+        locationVerified: Bool? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -522,6 +709,9 @@ struct HistorySnapshot: Codable, Identifiable {
         self.scoringVersion = scoringVersion
         self.proxyMode = proxyMode
         self.proxyIdentity = proxyIdentity
+        self.endpointSamples = endpointSamples
+        self.addressVerified = addressVerified
+        self.locationVerified = locationVerified
     }
 }
 

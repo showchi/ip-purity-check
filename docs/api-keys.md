@@ -1,84 +1,60 @@
-# API Key 配置说明
+# 可选风险库与本地缓存
 
-`ip-purity-check` 默认**零 API Key 也能完整运行**，但接入第三方风险库 API 后，可以把原本需要点开网页人工核对的“欺诈分 / 历史滥用举报次数”自动化纳入总分计算。
+默认检测无需密钥。IP 信息、各服务网络探测、地区比对和测速均可独立运行。默认无需 OpenAI、Anthropic 或 Google 的账号和模型 API Key。只有显式启用 [`--verify`](methodology.md#本机客户端实测) 才会尝试通过本机客户端调用模型，可能消耗账号额度。
 
----
+需要核对历史举报、欺诈分或代理标记时，可以单独配置下列服务。每次未命中缓存的查询会将检测到的 IPv4 提交给对应供应商，可能消耗其查询额度。价格、额度和可用字段请查阅供应商账户。
 
-## 一、免 Key vs 需要 Key 的项目总览
+## 配置方法
 
-| 检测模块 | 是否需要 API Key | 默认数据源 | 未配置 Key 时的行为 |
-| :--- | :--- | :--- | :--- |
-| 出口 IP / 国家 / 城市 / ASN / 时区 | **不需要** | `ipinfo.io/json`（兜底 `ipwho.is` / `api.ipify.org`） | 正常运行（免费公开额度） |
-| IP 类型（`hosting` / `proxy` / `mobile`） | **不需要** | `ip-api.com/json` + 关键词交叉规则 | 正常运行（免费公开额度） |
-| IPv6 泄漏检测 | **不需要** | `curl -6 ipinfo.io/json` | 正常运行 |
-| AI Agent 8 大端点连通性与风控探测 | **不需要** | 官方 Web / API 端点无鉴权探测 | 正常运行 |
-| **AbuseIPDB 历史滥用举报** | **需要（可选）** | `api.abuseipdb.com/api/v2/check` | 自动标为 `[SKIP]`，末尾附上带当前 IP 的网页直达链接 |
-| **Scamalytics 欺诈分** | **需要（可选）** | 用户专属 endpoint（如 `api11.scamalytics.com/v3/<user>`） | 自动标为 `[SKIP]`，末尾附上 Scamalytics 网页直达链接 |
-| **IPQualityScore (IPQS) 欺诈分** | **需要（可选）** | `ipqualityscore.com/api/json/ip` | 自动标为 `[SKIP]`，末尾附上网页直达链接 |
+| 数据源 | 配置字段 | 查询内容 |
+| --- | --- | --- |
+| [AbuseIPDB](https://www.abuseipdb.com/) | `ABUSEIPDB_API_KEY` | 过去 90 天的滥用置信分和举报次数 |
+| [Scamalytics](https://scamalytics.com/) | `SCAMALYTICS_API_URL` 和 `SCAMALYTICS_API_KEY` | 欺诈分和风险等级，兼容扁平及嵌套响应 |
+| [IPQualityScore](https://www.ipqualityscore.com/) | `IPQS_API_KEY` | 欺诈分及 `proxy`、`vpn`、`tor`、`recent_abuse` 标记 |
 
-> **说明**：我们**不会**要求你提供 OpenAI、Anthropic 或 Google 的 API Key。对官方 API 的连通性探测只发送无鉴权请求，利用 HTTP `401 / 404 / 405` 即可判断网络层可达且未被地区/WAF 拦截，零账号风险、零 Token 费用。
+CLI 从进程环境及当前工作目录的 `.env` 读取这些字段。环境变量优先。以下为 `.env` 示例，可只填写需要的库。使用真实密钥时请限制文件权限，例如 `chmod 600 .env`，并确保不会将其提交到 Git。
 
----
-
-## 二、需要你自行申请的可选 Key
-
-### 1. AbuseIPDB（`ABUSEIPDB_API_KEY`）
-
-- **查什么**：过去 90 天内该出口 IP 被全球管理员/防火墙举报的恶意行为次数与置信分（`abuseConfidenceScore`，0–100）。
-- **申请方式**：在 [AbuseIPDB](https://www.abuseipdb.com/) 注册免费账号，进入 Account → API 创建 Key。
-- **免费额度**：通常支持每日约 1,000 次免费查询（以官网最新策略为准），个人日常体检完全用不完。
-- **评分规则（v2.0 信誉维度内）**：
-  - `abuseConfidenceScore >= 50`：`[FAIL]` 高风险（扣 25 分，`REPUTATION_HIGH_RISK`）
-  - `abuseConfidenceScore >= 15` 或 举报次数 `>= 5`：`[WARN]` 轻中度历史举报（扣 10 分）
-  - 缺失/非数字/超出 `0–100` 范围：`[UNKNOWN]`（`DATA_QUALITY`）；网络/429/鉴权/HTTP 异常：`[WARN]`（扣 0 分，`DATA_QUALITY`）
-  - 其他：`[PASS]` 干净（不扣分）
-
-### 2. Scamalytics（`SCAMALYTICS_API_URL` + `SCAMALYTICS_API_KEY`）
-
-- 地址和密钥需在同一处成对配置。进程环境已提供任一字段时，不从 `.env` 补齐另一项。外层或内层返回错误、状态或风险等级类型异常时，记录 `DATA_QUALITY`，不计入查询成功数。
-- **查什么**：IP 欺诈分（`0–100`）与风险等级（`low` / `medium` / `high` / `very high`），支持 v3 嵌套 JSON 与扁平 JSON 两种返回格式。
-- **申请方式**：在 [Scamalytics](https://scamalytics.com/) 申请免费 API Key（每月约 5,000 次，以官网最新政策为准），批准后从邮件获取专属 API URL（**强制 `https://`**，请勿包含 `?key=...&ip=...`，工具会自动拼接参数）和 API Key。
-- **评分规则（v2.0 信誉维度内）**：
-  - `score >= 75` 或 `risk` 为 `"very high"` / `"very_high"`：`[FAIL]` 高风险（扣 25 分，`REPUTATION_HIGH_RISK`）
-  - `score >= 40` 或 `risk == "high"`：`[WARN]` 偏高风险（扣 12 分）
-  - `score >= 20` 或 `risk == "medium"`：`[WARN]` 中度风险（扣 5 分）
-  - 缺失/非数字/超出 `0–100` 范围：`[UNKNOWN]`（`DATA_QUALITY`）；网络/`429`/`401/403`/非 `200`/非 `https://`/含查询参数：`[WARN]`（扣 `0` 分，`DATA_QUALITY`）
-  - 其他：`[PASS]` 低风险（不扣分）。
-
-### 3. IPQualityScore（`IPQS_API_KEY`）
-
-- **查什么**：对代理/VPN/Tor 识别非常严格的综合欺诈分（`fraud_score`，0–100），以及 `proxy` / `vpn` / `tor` / `recent_abuse` 布尔标记。
-- **申请方式**：在 [IPQualityScore](https://www.ipqualityscore.com/) 注册免费账号，在控制台获取 API Key。
-- **免费额度**：一般按月提供免费额度（以官网最新策略为准）。
-- **评分规则（v2.0 信誉维度内，避免对正常代理过度判定）**：
-  - `recent_abuse == true` 或 `fraud_score >= 90`：`[FAIL]` 高风险（扣 25 分，`REPUTATION_HIGH_RISK`）
-  - `fraud_score >= 85`：`[WARN]` 偏高风险（扣 12 分）
-  - `fraud_score >= 70` 或命中任一 `proxy/vpn/tor` 标记：`[WARN]` 中度风险/代理特征（扣 6 分）
-  - 缺失/非数字/超出 `0–100` 范围：`[UNKNOWN]`（`DATA_QUALITY`）；网络/`429`/非 `200`/API 失败：`[WARN]`（扣 0 分，`DATA_QUALITY`）
-  - 其他：`[PASS]` 低风险（不扣分）
-
-> 多风险库组合计分采用去重有限累积策略：`最高单源扣分 + 次高源扣分 × 25%`（封顶 45 分），不无限叠加同一风险。
-
----
-
-## 三、如何安全地配置环境变量
-
-仅在需要时于终端导出，或放在本地 `.env` 文件中（权限建议 `chmod 600 .env`，工具启动时会自动加载当前目录 `.env` 中白名单内的 `ABUSEIPDB_API_KEY`、`SCAMALYTICS_API_URL`、`SCAMALYTICS_API_KEY` 与 `IPQS_API_KEY`；在 macOS 菜单栏 App 内置模式下若未填写仓库目录，也会自动尝试读取 `~/.config/ip-purity-check/.env`），**不要把 Key 写死到代码或提交进 Git 仓库**：
-
-```bash
-# 临时生效（当前终端窗口）
-export ABUSEIPDB_API_KEY="你的_abuseipdb_key"
-export SCAMALYTICS_API_URL="https://api11.scamalytics.com/v3/<你的用户名>/"
-export SCAMALYTICS_API_KEY="你的_scamalytics_key"
-export IPQS_API_KEY="你的_ipqs_key"
-
-ip-purity-check
+```dotenv
+ABUSEIPDB_API_KEY=替换为自己的密钥
+SCAMALYTICS_API_URL=https://api11.scamalytics.com/v3/替换为自己的用户名/
+SCAMALYTICS_API_KEY=替换为自己的密钥
+IPQS_API_KEY=替换为自己的密钥
 ```
 
-若想长期使用，可写入你本地的 `~/.zshrc` 或 `~/.bashrc`，然后执行 `source ~/.zshrc`。
+Scamalytics 地址和密钥需来自同一配置来源。进程环境只要提供了其中任意一项，就不会从 `.env` 补齐另一项。使用供应商分配的 HTTPS 地址，不要添加查询参数，工具按需附加凭据和 IP。
 
----
+macOS 菜单栏客户端可在设置中填写并保存到系统钥匙串。内置引擎模式未指定仓库时，可使用 `~/.config/ip-purity-check/.env`。自动刷新也会遵循风险库缓存规则。
 
-## 四、未来若扩展的可能数据源（均可选）
+## 如何看单库结果
 
-- **ipinfo.io Token（`IPINFO_TOKEN`）**：目前免 Token 足够个人使用；若未来面向团队高频调用触发限流，再补充即可。
+下表为工具 v3.1 采用的阈值，先检查高危，再检查提示。其余有效数据记为通过。单库结果只参与 IP 风险判定。
+
+| 数据源 | 高危 `fail` | 提示 `warn` |
+| --- | --- | --- |
+| AbuseIPDB | 置信分 ≥50 | 置信分 ≥15，或有任何历史举报。保留实际举报次数 |
+| Scamalytics | 分数 ≥75，或等级 `very high` / `very_high` | 分数 ≥20，或等级 `medium` / `high`。分数 ≥40 或 `high` 单列偏高 |
+| IPQS | 分数 ≥90，或 `recent_abuse=true` | 分数 ≥70，或存在代理、VPN、Tor 标记。分数 ≥85 单列偏高 |
+
+所有分值须为 0–100 的整数。AbuseIPDB 举报次数必须是非负整数，若返回中明确包含 `ipAddress`，还要与查询 IPv4 相同。IPQS 的成功标志及返回的风险标记须为布尔值。网络失败、配额不足、鉴权错误、异常结构和单库故障会记录 `DATA_QUALITY`，不计为成功。未配置的风险库跳过，缺少 IPv4 时不发起查询。
+
+应用分别展示有效库数与已配置库数。只配置一个库，即使该库查分为 0，仍不足以确认低风险。详见[风险等级和参考分](methodology.md)。
+
+同一次请求还可取得以下可选属性，无需再发请求。只保留已知类型与明确的布尔值，字段缺失或不识别时不补成阴性。
+
+- [AbuseIPDB](https://docs.abuseipdb.com/api/v2) 的 `usageType`、`isTor` 用于提示网络类型和 Tor 出口。
+- [IPQS](https://www.ipqualityscore.com/documentation/proxy-detection-api/response-parameters) 的 `connection_type`、`shared_connection` 用于提示网络类型和可能共享。字段取决于供应商返回内容及账号方案。住宅特征无法证明独享，可能共享也不能证明存在滥用。
+
+## 可选的 Spur 查询
+
+仅当显式指定 `--spur`，且进程环境中有 `SPUR_TOKEN` 并取得 IPv4 时，工具才把该地址提交到 [Spur Context API](https://docs.spur.us/context-api)。请通过可信的环境变量管理方式传入令牌。工具不从当前工作目录的 `.env` 加载这个令牌，也不提供明文命令行参数。
+
+每次启用都可能使用一次查询额度，结果不进入三库缓存，也不改变 `2/3`、`3/3` 的分母。工具核对返回的 IP 后只保留可识别的网络类型、匿名隧道标记和 `client.count` 等观测。[Spur 对该计数的说明](https://docs.spur.us/knowledgebase/faqs/what-does-client-count-mean-in-spurs-data)解释了为什么无法据此推算人数。缺少令牌、配额耗尽或响应无法核对时提示缺证。
+
+## 缓存与隐私
+
+- 每个库按 IPv4、供应商和配置独立复用有效结果，期限 **12 小时**。高危结果也会缓存。更换凭据或 Scamalytics 地址会隔离旧记录。
+- 缓存只存放观测时间、数值、风险等级、规范化网络属性或标记及完整性校验信息，不保存明文密钥、IP、完整 URL、响应正文或原始错误。文件名从配置与地址派生。它是本地文件，不能当作加密保险箱。
+- 在 macOS 默认位于 `~/Library/Caches/ip-purity-check/risk-v1/`，其他平台默认为 `~/.cache/ip-purity-check/risk-v1/`。若 `XDG_CACHE_HOME` 指向绝对路径则优先使用该目录。POSIX 系统要求应用目录和文件属于当前用户且无组或其他用户权限。不可用时回退到实时查询。
+- 每次成功写入时清理过期或超出 256 条的本版本缓存。过期记录不会命中。`checks[].meta.cached` 标记是否命中，`observed_at` 是原始观测的 Unix 秒数。已缓存的结果在有效期内可能落后于供应商。
+- `ip-purity-check --no-cache` 仅本次跳过读写，同时保留已有缓存。下一次普通检测仍可能使用有效期内的旧观测。`--recompute` 完全离线，不读取凭据或刷新数据。
+- 服务 API、Web、Google 账号入口、出口及测速不使用该缓存。`--history` 的本机样本和 macOS 检测历史单独存储。历史、报告和网页补检链接可能包含 IP、地区和代理主机等信息，分享前请自行脱敏。

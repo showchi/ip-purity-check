@@ -41,6 +41,7 @@ struct MenuBarView: View {
     @State private var showHistory = false
 
     private var l: L10n { service.l10n }
+    private var isV3: Bool { service.report?.isV3 == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -64,15 +65,27 @@ struct MenuBarView: View {
             footerActions
         }
         .padding(14)
-        .frame(width: 370, height: 460, alignment: .top)
+        .frame(width: isV3 ? 428 : 370, height: isV3 ? 610 : 460, alignment: .top)
         .background(WindowAppearanceBridge(theme: service.appTheme))
         .onChange(of: detailMode) { _ in
             showUnscored = false
         }
+        .onChange(of: isV3) { _ in
+            detailMode = .collapsed
+        }
+    }
+
+    private var historySummary: HistoryStatistics? {
+        guard let report = service.report, report.supportsEgressHistory,
+              showHistory || report.reasonCodes?.contains("WEB_CHALLENGE") == true,
+              let latest = service.history.first, latest.ipv4 == report.ipv4,
+              latest.scoringVersion == report.scoringVersion else { return nil }
+        return HistoryStatistics(service.history, targets: Set(report.targetServices.map(\.id)))
     }
 
     private var mainScrollContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let stats = historySummary
+        return VStack(alignment: .leading, spacing: 10) {
             if let err = service.errorMessage {
                 banner(text: err, color: .red, icon: "exclamationmark.triangle.fill")
             }
@@ -83,10 +96,14 @@ struct MenuBarView: View {
 
             if let report = service.report {
                 summaryCard(report)
-                if let dims = report.dimensions, !dims.isEmpty {
-                    dimensionsRow(dims, scoringVersion: report.scoringVersion)
+                if report.isV3 {
+                    ReadinessView(report: report, l: l, history: stats)
+                } else {
+                    if let dims = report.dimensions, !dims.isEmpty {
+                        dimensionsRow(dims, scoringVersion: report.scoringVersion)
+                    }
+                    agentStatusGrid(report)
                 }
-                agentStatusGrid(report)
                 detailsToggleRow(report)
 
                 if detailMode.isExpanded {
@@ -110,7 +127,7 @@ struct MenuBarView: View {
             }
 
             if showHistory && !service.history.isEmpty {
-                historySection
+                historySection(stats)
             }
         }
     }
@@ -260,7 +277,7 @@ struct MenuBarView: View {
                         .font(.headline)
                         .lineLimit(1)
                     if let report = service.report {
-                        Text(l.verdictLabel(report.verdict))
+                        Text(report.isV3 ? l.readinessLabel(report.verdict) : l.verdictLabel(report.verdict))
                             .font(.caption2.bold())
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -297,9 +314,14 @@ struct MenuBarView: View {
             Spacer()
 
             if let report = service.report {
-                Text(report.score.map(String.init) ?? "—")
-                    .font(.system(size: 28, weight: .bold, design: .rounded))
-                    .foregroundStyle(service.statusColor)
+                if report.isV3 {
+                    Text(l.en ? "Expected \(report.probeSummary)" : "预期响应 \(report.probeSummary)")
+                        .font(.caption.bold().monospacedDigit())
+                } else {
+                    Text(report.score.map(String.init) ?? "—")
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
+                        .foregroundStyle(service.statusColor)
+                }
             }
 
             Button {
@@ -339,7 +361,7 @@ struct MenuBarView: View {
                     .help(l.copyIPHelp)
                 }
                 Spacer()
-                Text(l.ipTypeLabel(report.ipType))
+                Text(report.isV3 ? l.ipTypeSignal(report.ipType) : l.ipTypeLabel(report.ipType))
                     .font(.caption2)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -348,9 +370,20 @@ struct MenuBarView: View {
             }
             HStack(spacing: 8) {
                 Label(report.locationSummary.isEmpty ? l.unknownRegion : report.locationSummary, systemImage: "globe")
+                if report.reasonCodes?.contains("GEO_DISAGREEMENT") == true {
+                    Text(l.en ? "Geo mismatch" : "定位分歧").foregroundStyle(.orange)
+                } else if report.reasonCodes?.contains("IP_SOURCE_MISMATCH") == true {
+                    Text(l.en ? "Source conflict" : "出口冲突").foregroundStyle(.orange)
+                }
                 if !report.providerSummary.isEmpty {
                     Text("·")
                     Text(report.providerSummary).lineLimit(1)
+                }
+                if report.isV3 {
+                    Spacer(minLength: 0)
+                    Text(l.ipv6Label(report))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(report.reasonCodes?.contains("IPV6_COUNTRY_MISMATCH") == true ? Color.orange : Color.secondary)
                 }
             }
             .font(.caption)
@@ -536,10 +569,10 @@ struct MenuBarView: View {
 
     private func checksList(_ report: PurityReport) -> some View {
         let groups = ReportDetailGroups.build(from: report)
-        let dims = report.dimensions ?? [:]
+        let dims = report.isV3 ? [:] : report.dimensions ?? [:]
 
         return VStack(alignment: .leading, spacing: 8) {
-            if let activeDim = detailMode.activeDimension {
+            if !report.isV3, let activeDim = detailMode.activeDimension {
                 focusedDimensionSection(activeDim, groups: groups, dims: dims, report: report)
             } else {
                 allGroupedSections(groups: groups, dims: dims, report: report)
@@ -730,7 +763,7 @@ struct MenuBarView: View {
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        if showPenalty, item.layer != "supplemental", let pen = item.penalty, pen > 0 {
+                        if !report.isV3, showPenalty, item.layer != "supplemental", let pen = item.penalty, pen > 0 {
                             Text("-\(pen)")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
@@ -740,7 +773,17 @@ struct MenuBarView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    if let timingLine = item.timing?.compactSummary(l10n: l) {
+                    if report.isV3, item.meta?.cached == true {
+                        HStack(spacing: 3) {
+                            Text(l.en ? "Cached" : "缓存结果")
+                            if let observed = item.meta?.observedAt {
+                                Text(Date(timeIntervalSince1970: TimeInterval(observed)), format: .dateTime.month().day().hour().minute())
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                    if let timingLine = item.timing?.compactSummary(l10n: l, diagnosticsOnly: report.isV3) {
                         Text(timingLine)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.tertiary)
@@ -767,7 +810,7 @@ struct MenuBarView: View {
         }
     }
 
-    private var historySection: some View {
+    private func historySection(_ stats: HistoryStatistics?) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Divider()
             HStack {
@@ -782,18 +825,38 @@ struct MenuBarView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             }
+            if let report = service.report, report.supportsEgressHistory {
+                if let stats {
+                    HistoryStatisticsView(stats: stats, l: l)
+                    DisclosureGroup(l.en ? "Recent runs" : "最近检测记录") { historyRows }
+                        .font(.caption2)
+                } else {
+                    Text(l.en ? "No comparable egress history." : "当前出口或代理路径未经确认，暂无可比统计。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    historyRows
+                }
+            } else {
+                historyRows
+            }
+        }
+    }
+
+    private var historyRows: some View {
+        VStack(alignment: .leading, spacing: 4) {
             ForEach(service.history.prefix(20)) { snap in
                 HStack(spacing: 6) {
                     Text(snap.timestamp, format: .dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    Text(snap.ipv4)
+                    Text(snap.ipv4.isEmpty ? l.noIPv4 : snap.ipv4)
                         .font(.caption2.monospaced())
                     Spacer()
-                    Text(snap.asn.isEmpty ? snap.country : snap.asn)
+                    let location = snap.geoCandidates?.joined(separator: " / ") ?? (snap.locationVerified == false ? "?" : snap.country)
+                    Text([snap.asn, location]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text(snap.score.map(String.init) ?? "—")
+                    Text(snap.endpointSamples == nil ? snap.score.map(String.init) ?? "—" : l.readinessLabel(snap.verdict))
                         .font(.caption2.bold().monospacedDigit())
                         .foregroundStyle(color(for: snap.verdict.lowercased()))
                 }

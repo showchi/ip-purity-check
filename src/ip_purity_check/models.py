@@ -1,14 +1,17 @@
-"""v2.0 结构化数据模型与协议常量（零第三方依赖、纯离线）。"""
+"""报告数据模型与协议常量。V2 字段与类型保留给历史报告和旧客户端。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-SCHEMA_VERSION = 2
-SCORING_VERSION = "2.1"
+from .regions import RegionPolicy
+
+SCHEMA_VERSION = 3
+SCORING_VERSION = "3.1"
 
 ALL_TARGET_SERVICES = ("codex", "claude", "gemini", "antigravity")
+PROBE_CLIENTS = ("curl", "browser-tls", "urllib", "webkit")
 
 SERVICE_ENDPOINTS_MAP: Dict[str, Dict[str, Any]] = {
     "codex": {
@@ -55,6 +58,21 @@ def service_auxiliary_endpoints(svc_id: str) -> Tuple[Tuple[str, str], ...]:
 TARGET_PRIMARY_API_IDS = frozenset(
     cfg["primary_api"] for cfg in SERVICE_ENDPOINTS_MAP.values()
 )
+GATEWAY_IDS = frozenset(("google_gemini_api", "antigravity_api", "antigravity_daily"))
+
+# GET 无鉴权探测能验证的响应。网关根目录的 404 不能套用到业务路径。
+EXPECTED_API_STATUSES = {
+    "openai_api": (200, 401),
+    "claude_api": (200, 401, 405),
+    "google_gemini_api": (200, 404),
+    "antigravity_api": (200, 404),
+    "antigravity_daily": (200, 404),
+}
+EXPECTED_WEB_STATUSES = (200, 301, 302, 303, 307, 308)
+WARM_FAILURE_CODES = frozenset((
+    "API_ACCESS_DENIED", "API_CHALLENGE", "PROBE_ERROR", "PROXY_AUTH_REQUIRED",
+    "SERVICE_RATE_LIMITED", "SERVICE_UNAVAILABLE",
+))
 
 # 多对多端点归属映射（共享端点如 google_oauth 同时归属 gemini 与 antigravity）
 _ENDPOINT_TO_SERVICES_MUT: Dict[str, List[str]] = {}
@@ -86,7 +104,7 @@ def target_endpoint_ids(target_services: Iterable[str]) -> Set[str]:
         if any(svc_id in target_set for svc_id in svc_ids)
     }
 _IPV4_REASONS = frozenset((
-    "IP_SOURCE_MISMATCH", "IPV4_UNAVAILABLE", "COUNTRY_RESTRICTED",
+    "IP_SOURCE_MISMATCH", "GEO_DISAGREEMENT", "IPV4_UNAVAILABLE", "COUNTRY_RESTRICTED",
     "COUNTRY_UNKNOWN", "COUNTRY_UNVERIFIED_HTTP", "COUNTRY_UNLISTED",
 ))
 _IPV6_REASONS = frozenset(("IPV6_UNVERIFIED", "IPV6_COUNTRY_MISMATCH"))
@@ -117,7 +135,7 @@ _SERVICE_REASONS = TRANSPORT_FAIL_CODES | CAPABILITY_ERROR_CODES | frozenset((
     "PROXY_AUTH_REQUIRED", "NETWORK_OFFLINE",
 ))
 _LOCAL_OR_PROXY_REASONS = CAPABILITY_ERROR_CODES | {"PROXY_AUTH_REQUIRED", "NETWORK_OFFLINE"}
-SUPPORTED_RECOMPUTE_SCHEMA_VERSIONS = frozenset((1, 2))
+SUPPORTED_RECOMPUTE_SCHEMA_VERSIONS = frozenset((1, 2, 3))
 VALID_CHECK_STATUSES = frozenset(("pass", "warn", "fail", "unknown", "skip"))
 
 
@@ -172,6 +190,9 @@ class HttpResponse:
     warm_latency_ms: Optional[int] = None
     warm_ttfb_ms: Optional[int] = None
     connection_reused: Optional[bool] = None
+    warm_http_status: Optional[int] = None
+    warm_exit_code: Optional[int] = None
+    warm_response: Optional[HttpResponse] = field(default=None, repr=False)
 
 
 @dataclass
@@ -223,6 +244,30 @@ class DimensionScore:
 
 
 @dataclass
+class ServiceSpeed:
+    score: Optional[int] = None
+    metric: str = "none"
+    cold_ms: Optional[int] = None
+    warm_ms: Optional[int] = None
+    cold_tier: Optional[str] = None
+    warm_tier: Optional[str] = None
+    evidence_level: str = "none"
+    reason_codes: List[str] = field(default_factory=list)
+
+
+@dataclass
+class RiskAssessment:
+    level: str = "unknown"
+    observation: str = "unavailable"
+    network_types: Dict[str, str] = field(default_factory=dict)
+    sharing: str = "unknown"
+    score: Optional[int] = None
+    evidence_level: str = "none"
+    reason_codes: List[str] = field(default_factory=list)
+    providers_total: int = len(REPUTATION_CHECK_IDS)
+
+
+@dataclass
 class ServiceAssessment:
     id: str
     title: str
@@ -233,6 +278,17 @@ class ServiceAssessment:
     detail: str = ""
     detail_codes: Optional[List[str]] = None
     target: bool = True
+
+
+@dataclass
+class ServiceReadiness(ServiceAssessment):
+    api_status: str = "unknown"
+    probe_scope: str = "api"
+    expected_response: bool = False
+    evidence_level: str = "none"
+    region_policy: Optional[RegionPolicy] = None
+    advice: str = "unverified"
+    speed: ServiceSpeed = field(default_factory=ServiceSpeed)
 
 
 @dataclass
@@ -248,8 +304,8 @@ class CoverageInfo:
 class Report:
     proxy_used: str
     proxy_source: str
-    schema_version: int = SCHEMA_VERSION
-    scoring_version: str = SCORING_VERSION
+    schema_version: int = 2
+    scoring_version: str = "2.1"
     assessment_mode: str = "basic"  # "basic" | "enriched" | "partial"
     ipv4: str = ""
     country: str = ""
@@ -273,3 +329,38 @@ class Report:
     recommendations: List[str] = field(default_factory=list)
     manual_links: List[Dict[str, str]] = field(default_factory=list)
     elapsed_ms: int = 0
+
+
+@dataclass(frozen=True)
+class SpurObservation:
+    status: str
+    ipv4: str = ""
+    client_count: Optional[int] = None
+    network_type: Optional[str] = None
+    anonymous_tunnel: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class ClientCheck:
+    status: str
+    elapsed_ms: int
+
+
+@dataclass
+class UsageAdvice:
+    """每个场景的首要结论。浏览器指向端点，其余场景指向产品。"""
+    code: str
+    targets: List[str] = field(default_factory=list)
+
+
+@dataclass
+class ReadinessReport(Report):
+    schema_version: int = SCHEMA_VERSION
+    scoring_version: str = SCORING_VERSION
+    score: Optional[int] = None
+    risk: RiskAssessment = field(default_factory=RiskAssessment)
+    services: List[ServiceReadiness] = field(default_factory=list)
+    history: Optional[Dict[str, Any]] = None
+    client_checks: Dict[str, ClientCheck] = field(default_factory=dict)
+    spur: Optional[SpurObservation] = None
+    usage: Dict[str, UsageAdvice] = field(default_factory=dict)

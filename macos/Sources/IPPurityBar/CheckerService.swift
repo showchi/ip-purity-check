@@ -1,3 +1,5 @@
+import CFNetwork
+import CryptoKit
 import Foundation
 import SwiftUI
 
@@ -7,6 +9,7 @@ final class CheckerService: ObservableObject {
         case cliNotFound
         case cliEmptyOutput
         case cliTimedOut
+        case incompatibleReport
         case cliFailed(exitCode: Int, detail: String)
         case keychainReadFailed
         case keychainRestored
@@ -19,6 +22,8 @@ final class CheckerService: ObservableObject {
             case .cliNotFound: return l10n.cliNotFoundError
             case .cliEmptyOutput: return l10n.cliEmptyOutputError
             case .cliTimedOut: return l10n.cliTimedOutError
+            case .incompatibleReport:
+                return l10n.en ? "Unsupported or incomplete CLI report" : "CLI 报告版本不兼容或缺少必要证据"
             case .cliFailed(let exitCode, let detail): return l10n.cliFailedError(exitCode: exitCode, detail: detail)
             case .keychainReadFailed: return l10n.keychainReadFailedError
             case .keychainRestored: return l10n.keychainRestoredNotice
@@ -129,15 +134,22 @@ final class CheckerService: ObservableObject {
         savedCredentials = candidate
         recoveredCredentials = nil
         // 新配置尚未获得结果，历史仍保留，但菜单栏和复制入口不再显示旧出口。
-        report = nil
-        lastUpdated = nil
-        copiedIP = false
+        invalidateActiveReport()
         activeError = nil
         return true
     }
 
+    private func invalidateActiveReport() {
+        report = nil
+        lastUpdated = nil
+        copyResetTask?.cancel()
+        copyResetTask = nil
+        copiedIP = false
+    }
+
+    private var copyResetTask: Task<Void, Never>?
     private var timer: Timer?
-    private let maxHistory = 100
+    private let maxHistory = 1000
     private let historyRetentionDays = 30
     private var keychainLoaded = true
 
@@ -178,18 +190,23 @@ final class CheckerService: ObservableObject {
         decoder.dateDecodingStrategy = .iso8601
         guard let decoded = try? decoder.decode([HistorySnapshot].self, from: data) else { return [] }
         let cutoff = Date().addingTimeInterval(-TimeInterval(retentionDays * 86_400))
-        return Array(decoded.filter { $0.timestamp >= cutoff }.prefix(maxCount))
+        let now = Date()
+        return Array(decoded.filter { $0.timestamp >= cutoff && $0.timestamp <= now }.prefix(maxCount))
     }
 
     private static func saveHistory(_ items: [HistorySnapshot]) {
         let url = historyFileURL
         let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted]
         guard let data = try? encoder.encode(items) else { return }
-        try? data.write(to: url, options: .atomic)
+        let temp = dir.appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: temp.path, contents: data,
+                                             attributes: [.posixPermissions: 0o600]) else { return }
+        defer { try? FileManager.default.removeItem(at: temp) }
+        _ = rename(temp.path, url.path)
     }
 
     static func defaultRepoPath() -> String {
@@ -208,6 +225,12 @@ final class CheckerService: ObservableObject {
     var menuBarTitle: String {
         if isChecking && report == nil {
             return "…"
+        }
+        if let report, report.isV3 {
+            if report.targetServices.first?.probeScope != nil {
+                return (l10n.en ? "Net " : "网络 ") + report.probeSummary
+            }
+            return "API \(report.apiPassSummary)"
         }
         if let report, let score = report.score {
             return "\(score)"
@@ -237,45 +260,263 @@ final class CheckerService: ObservableObject {
         }
     }
 
-    /// X05: 生成不含认证凭据的代理配置身份（仅保留 scheme://host:port 或空字符串），防止不同自定义代理混算漂移
+    private nonisolated static let unparsedProxy = "custom:unparsed"
+
+    struct SystemProxyBypassInfo: Equatable {
+        let exceptions: [String]
+        let excludeSimple: Bool
+        let pacEnabled: Bool
+        let hasFixedProxy: Bool
+        let httpProxy: String
+        let httpsProxy: String
+        let socksProxy: String
+
+        init(
+            exceptions: [String],
+            excludeSimple: Bool,
+            pacEnabled: Bool,
+            hasFixedProxy: Bool,
+            httpProxy: String = "",
+            httpsProxy: String = "",
+            socksProxy: String = ""
+        ) {
+            self.exceptions = exceptions
+            self.excludeSimple = excludeSimple
+            self.pacEnabled = pacEnabled
+            self.hasFixedProxy = hasFixedProxy
+            self.httpProxy = httpProxy
+            self.httpsProxy = httpsProxy
+            self.socksProxy = socksProxy
+        }
+
+        /// macOS CFNetwork 对 https:// 仅走 HTTPS 或 SOCKS 系统代理，纯 HTTP 系统代理会直连。
+        var supportsHTTPSProxy: Bool { !httpsProxy.isEmpty || !socksProxy.isEmpty }
+
+        static let empty = SystemProxyBypassInfo(exceptions: [], excludeSimple: false, pacEnabled: false, hasFixedProxy: false)
+    }
+
+    private nonisolated static func formatSystemProxyURL(scheme: String, rawHost: Any?, rawPort: Any?) -> String {
+        guard let hostStr = rawHost as? String else { return "" }
+        var host = hostStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, !host.contains(where: { "/?#@\\*".contains($0) || $0.isWhitespace }) else { return "" }
+        if host.hasPrefix("[") || host.hasSuffix("]") {
+            guard host.hasPrefix("["), host.hasSuffix("]") else { return "" }
+            let inner = String(host.dropFirst().dropLast())
+            var addr = in6_addr()
+            guard inet_pton(AF_INET6, inner, &addr) == 1 else { return "" }
+        } else if host.contains(":") {
+            var addr = in6_addr()
+            guard inet_pton(AF_INET6, host, &addr) == 1 else { return "" }
+            host = "[\(host)]"
+        }
+        guard let portNum = rawPort as? NSNumber, CFGetTypeID(portNum) != CFBooleanGetTypeID() else { return "" }
+        let port = portNum.intValue
+        guard (1...65535).contains(port) else { return "" }
+        return "\(scheme)://\(host.lowercased()):\(port)"
+    }
+
+    nonisolated static func parseSystemProxySettings(_ raw: [String: Any]) -> SystemProxyBypassInfo {
+        let exceptions = (raw[kCFNetworkProxiesExceptionsList as String] as? [String] ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let excludeSimple = (raw[kCFNetworkProxiesExcludeSimpleHostnames as String] as? NSNumber)?.intValue == 1
+        let pacEnabled = (raw[kCFNetworkProxiesProxyAutoConfigEnable as String] as? NSNumber)?.intValue == 1
+        let httpOn = (raw[kCFNetworkProxiesHTTPEnable as String] as? NSNumber)?.intValue == 1
+        let httpsOn = (raw[kCFNetworkProxiesHTTPSEnable as String] as? NSNumber)?.intValue == 1
+        let socksOn = (raw[kCFNetworkProxiesSOCKSEnable as String] as? NSNumber)?.intValue == 1
+        let httpProxy = httpOn
+            ? formatSystemProxyURL(scheme: "http", rawHost: raw[kCFNetworkProxiesHTTPProxy as String], rawPort: raw[kCFNetworkProxiesHTTPPort as String])
+            : ""
+        let httpsProxy = httpsOn
+            ? formatSystemProxyURL(scheme: "http", rawHost: raw[kCFNetworkProxiesHTTPSProxy as String], rawPort: raw[kCFNetworkProxiesHTTPSPort as String])
+            : ""
+        let socksProxy = socksOn
+            ? formatSystemProxyURL(scheme: "socks5h", rawHost: raw[kCFNetworkProxiesSOCKSProxy as String], rawPort: raw[kCFNetworkProxiesSOCKSPort as String])
+            : ""
+        // 刻意偏保守：仅要求 host 非空而不强制端口合法（与 Python has_fixed_proxy 略有差异），
+        // 端口缺失时宁可将 Safari 探测标为 supplemental 也不冒险按同路径计入结论。
+        let httpEnabled = httpOn && !(raw[kCFNetworkProxiesHTTPProxy as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let httpsEnabled = httpsOn && !(raw[kCFNetworkProxiesHTTPSProxy as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let socksEnabled = socksOn && !(raw[kCFNetworkProxiesSOCKSProxy as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return SystemProxyBypassInfo(
+            exceptions: Array(Set(exceptions)).sorted(),
+            excludeSimple: excludeSimple,
+            pacEnabled: pacEnabled,
+            hasFixedProxy: httpEnabled || httpsEnabled || socksEnabled,
+            httpProxy: httpProxy,
+            httpsProxy: httpsProxy,
+            socksProxy: socksProxy
+        )
+    }
+
+    nonisolated static func readSystemProxyBypass() -> SystemProxyBypassInfo {
+        guard let raw = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return .empty
+        }
+        return parseSystemProxySettings(raw)
+    }
+
+    nonisolated static func bypassDigest(
+        _ env: [String: String],
+        systemMode: String? = nil,
+        systemBypass: SystemProxyBypassInfo? = nil
+    ) -> String? {
+        var entries = [env["NO_PROXY"] ?? "", env["no_proxy"] ?? ""]
+        let hasEnvBypass = entries.contains(where: { !$0.isEmpty })
+        let hasSystemDetail = systemBypass.map {
+            !$0.exceptions.isEmpty || $0.excludeSimple || $0.pacEnabled
+                || !$0.httpProxy.isEmpty || !$0.httpsProxy.isEmpty || !$0.socksProxy.isEmpty
+        } ?? false
+        let includeSystem = (systemMode == "system (macOS)" || systemMode == "system (macOS PAC)") && hasSystemDetail
+        guard hasEnvBypass || includeSystem else { return nil }
+        if includeSystem, let sys = systemBypass {
+            entries.append("sys:exc=\(sys.exceptions.count)")
+            entries.append(contentsOf: sys.exceptions)
+            entries.append(contentsOf: [
+                "sys:simple=" + (sys.excludeSimple ? "1" : "0"),
+                "sys:pac=" + (sys.pacEnabled ? "1" : "0"),
+                "sys:http=" + sys.httpProxy,
+                "sys:https=" + sys.httpsProxy,
+                "sys:socks=" + sys.socksProxy,
+            ])
+        }
+        return Data(SHA256.hash(data: Data(entries.joined(separator: "\u{0}").utf8))).base64EncodedString()
+    }
+
+    nonisolated static func isSafariPathComparable(
+        report: PurityReport,
+        customProxy: String,
+        env: [String: String],
+        systemBypass: SystemProxyBypassInfo? = nil
+    ) -> Bool {
+        let hasNoProxy = ["NO_PROXY", "no_proxy"]
+            .contains { !(env[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if hasNoProxy || customProxy.lowercased().hasPrefix("https://") {
+            return false
+        }
+        if !customProxy.isEmpty {
+            return true
+        }
+        let hasEnvProxy = ["ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+            .contains { !(env[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if hasEnvProxy {
+            return false
+        }
+        if report.proxySource == "system (macOS PAC)" || systemBypass?.pacEnabled == true {
+            return false
+        }
+        if report.proxySource == "system (macOS)" {
+            // 纯 HTTP 系统代理下 CFNetwork/WKWebView 对 https:// 走直连，与 CLI 回退 HTTP 代理路径不一致。
+            return systemBypass?.supportsHTTPSProxy ?? true
+        }
+        // 旧版 CLI 返回 system/TUN 但宿主机开启了 macOS 系统代理时，WKWebView 会走系统代理而 CLI 走直连，不可比。
+        if systemBypass?.hasFixedProxy == true {
+            return false
+        }
+        return true
+    }
+
+    /// 只保留 scheme://host:port。未转义的 /?# 可能把凭据误解析成主机，必须在取 host 前拒绝。
     nonisolated static func proxyIdentity(for rawProxy: String) -> String {
         let trimmed = rawProxy.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let candidate = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
-        guard let comps = URLComponents(string: candidate), let host = comps.host, !host.isEmpty else {
-            return "custom:unparsed"
+        guard !candidate.contains(where: \.isWhitespace), !candidate.contains("\\"),
+              let separator = candidate.range(of: "://"),
+              let comps = URLComponents(string: candidate), let scheme = comps.scheme?.lowercased(),
+              ["http", "https", "socks4", "socks4a", "socks5", "socks5h"].contains(scheme),
+              let host = comps.host, !host.isEmpty, !host.contains(where: { "*/?#@\\".contains($0) || $0.isWhitespace }),
+              (1...65535).contains(comps.port ?? 1) else { return unparsedProxy }
+        if let auth = candidate.firstIndex(of: "@") {
+            guard auth == candidate.lastIndex(of: "@"), auth > separator.upperBound,
+                  !candidate[separator.upperBound..<auth].contains(where: { "/?#".contains($0) }),
+                  comps.user != nil || comps.password != nil else { return unparsedProxy }
         }
-        let scheme = (comps.scheme ?? "http").lowercased()
         let portPart = comps.port.map { ":\($0)" } ?? ""
         return "\(scheme)://\(host.lowercased())\(portPart)"
     }
 
+    /// 仅对认证代理的非空用户名做单向 SHA-256 摘要，隔离同网关不同子账号且绝不落盘明文凭据。
+    nonisolated static func proxyAccountDigest(for rawProxy: String) -> String? {
+        let trimmed = rawProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, proxyIdentity(for: trimmed) != unparsedProxy else { return nil }
+        let candidate = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let comps = URLComponents(string: candidate),
+              let user = comps.user, !user.isEmpty else { return nil }
+        return Data(SHA256.hash(data: Data(user.utf8))).base64EncodedString()
+    }
+
+    nonisolated static func proxyAccountDigest(
+        mode: String,
+        customProxy: String,
+        env: [String: String]
+    ) -> String? {
+        guard mode != "direct (--direct)" else { return nil }
+        let trimmedCustom = customProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCustom.isEmpty {
+            return proxyAccountDigest(for: trimmedCustom)
+        }
+        if mode.hasPrefix("env ("), mode.hasSuffix(")") {
+            let key = String(mode.dropFirst(5).dropLast())
+            if let raw = env[key], !raw.isEmpty {
+                return proxyAccountDigest(for: raw)
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func historyPath(
+        _ report: PurityReport, customProxy: String
+    ) -> (mode: String, identity: String) {
+        guard report.isV3 else {
+            return (report.proxySource, proxyIdentity(for: customProxy))
+        }
+        let knownModes = ["env (ALL_PROXY)", "env (all_proxy)", "env (HTTPS_PROXY)",
+                          "env (https_proxy)", "env (HTTP_PROXY)", "env (http_proxy)",
+                          "direct (--direct)", "cli (--proxy)", "system (macOS)",
+                          "system (macOS PAC)", "system/TUN"]
+        let mode = report.proxySource.hasPrefix("system/TUN") ? "system/TUN"
+            : (knownModes.contains(report.proxySource) ? report.proxySource : "unknown")
+        let proxy = customProxy.isEmpty && (mode.hasPrefix("env (") || mode == "system (macOS)")
+            ? report.proxyUsed : customProxy
+        if mode == "unknown" || ((mode.hasPrefix("env (") || mode == "cli (--proxy)" || mode == "system (macOS)")
+            && (proxy.isEmpty || proxy == "none")) {
+            return (mode, unparsedProxy)
+        }
+        return (mode, proxyIdentity(for: proxy))
+    }
+
     /// 仅在相同 scoringVersion、proxyMode 与 proxyIdentity 的最近 5 条记录内检测出口漂移
     var driftMessage: String? {
-        guard let current = report, !current.ipv4.isEmpty else { return nil }
+        guard let current = report, !current.ipv4.isEmpty, history.first?.addressVerified != false else { return nil }
         let currentVersion = current.scoringVersion ?? "1.0"
-        let currentMode = current.proxySource
-        let currentIdentity = Self.proxyIdentity(for: configuration.proxy)
+        let path = Self.historyPath(current, customProxy: configuration.proxy)
+        guard path.identity != Self.unparsedProxy else { return nil }
+        let bypass = history.first?.proxyBypassDigest
+        let accountDigest = history.first?.proxyAccountDigest
         let recent = history
             .filter {
                 ($0.scoringVersion ?? "1.0") == currentVersion
-                    && $0.proxyMode == currentMode
-                    && ($0.proxyIdentity ?? "") == currentIdentity
+                    && $0.proxyMode == path.mode
+                    && ($0.proxyIdentity ?? "") == path.identity
+                    && $0.addressVerified != false
+                    && $0.proxyBypassDigest == bypass
+                    && $0.proxyAccountDigest == accountDigest
+                    && !$0.ipv4.isEmpty
             }
             .prefix(5)
-            .filter { !$0.ipv4.isEmpty }
         guard recent.count >= 2 else { return nil }
         let uniqueIPs = Set(recent.map(\.ipv4))
         let uniqueASNs = Set(recent.map(\.asn).filter { !$0.isEmpty })
         if uniqueIPs.count >= 2 {
             if l10n.en {
                 if uniqueASNs.count >= 2 {
-                    return "Egress drift: \(uniqueIPs.count) IPs / \(uniqueASNs.count) ASNs in last \(recent.count) checks (dynamic pool suspected)"
+                    return "Observed \(uniqueIPs.count) IPs / \(uniqueASNs.count) ASNs in the last \(recent.count) checks"
                 }
                 return "Egress IP changed: \(uniqueIPs.count) different IPs in last \(recent.count) checks"
             }
             if uniqueASNs.count >= 2 {
-                return "检测到出口漂移：最近 \(recent.count) 次出现 \(uniqueIPs.count) 个 IP / \(uniqueASNs.count) 个 ASN（疑似动态出口池）"
+                return "最近 \(recent.count) 次观测到 \(uniqueIPs.count) 个 IP / \(uniqueASNs.count) 个 ASN"
             }
             return "检测到出口 IP 变化：最近 \(recent.count) 次出现 \(uniqueIPs.count) 个不同 IP"
         }
@@ -341,29 +582,64 @@ final class CheckerService: ObservableObject {
                 guard pendingCheck == nil else { continue }
                 self.report = merged
                 self.lastUpdated = Date()
-                if !merged.ipv4.isEmpty {
-                    let snap = HistorySnapshot(
-                        timestamp: Date(),
+                // 一次检测只在补测及重算完成后入库一次。V3 无出口时仍需留下端点失败。
+                if merged.isV3 || !merged.ipv4.isEmpty {
+                    let path = Self.historyPath(merged, customProxy: input.proxy)
+                    let egress = merged.primaryChecks.first { $0.checkId == "egress_ip" && $0.layer == "egress" }
+                    let cleanASN = merged.asn.range(of: #"^AS[0-9]{1,10}$"#, options: .regularExpression) != nil ? merged.asn : ""
+                    let now = Date()
+                    var snap = HistorySnapshot(
+                        timestamp: now,
                         ipv4: merged.ipv4,
-                        asn: merged.asn,
+                        asn: cleanASN,
                         country: merged.country,
-                        score: merged.score,
+                        score: merged.isV3 ? nil : merged.score,
                         verdict: merged.verdict,
                         scoringVersion: merged.scoringVersion,
-                        proxyMode: merged.proxySource,
-                        proxyIdentity: Self.proxyIdentity(for: input.proxy)
+                        proxyMode: path.mode,
+                        proxyIdentity: path.identity,
+                        endpointSamples: merged.isV3 ? EndpointSample.capture(merged) : nil,
+                        addressVerified: merged.supportsEgressHistory ? egress?.meta?.ipTrusted == true : nil,
+                        locationVerified: merged.isV3 ? egress?.status == "pass" : nil
                     )
+                    if snap.addressVerified == true, egress?.reasonCode == "GEO_DISAGREEMENT" {
+                        var codes: [String] = []
+                        for source in egress?.meta?.ipSources ?? [] where source.ipv4 == merged.ipv4 {
+                            let code = source.country
+                            if code.utf8.count == 2, code.utf8.allSatisfy({ (65...90).contains($0) }),
+                               !codes.contains(code) { codes.append(code) }
+                        }
+                        if codes.count > 1 { snap.geoCandidates = codes }
+                    }
+                    if merged.isV3 && path.mode != "direct (--direct)" {
+                        let env = ProcessInfo.processInfo.environment
+                        let sysBypass = (path.mode == "system (macOS)" || path.mode == "system (macOS PAC)")
+                            ? Self.readSystemProxyBypass() : nil
+                        snap.proxyBypassDigest = Self.bypassDigest(
+                            env,
+                            systemMode: path.mode,
+                            systemBypass: sysBypass
+                        )
+                        snap.proxyAccountDigest = Self.proxyAccountDigest(
+                            mode: path.mode,
+                            customProxy: input.proxy,
+                            env: env
+                        )
+                    }
                     history.insert(snap, at: 0)
-                    let cutoff = Date().addingTimeInterval(-TimeInterval(historyRetentionDays * 86_400))
-                    history = Array(history.filter { $0.timestamp >= cutoff }.prefix(maxHistory))
+                    let cutoff = now.addingTimeInterval(-TimeInterval(historyRetentionDays * 86_400))
+                    history = Array(history.filter { $0.timestamp >= cutoff && $0.timestamp <= now }.prefix(maxHistory))
                     persist(history)
                 }
-            } catch let cliError as CLIExecutionError {
-                if pendingCheck == nil { activeError = cliError.bannerError }
-            } catch ProcessRunnerError.timedOut {
-                if pendingCheck == nil { activeError = .cliTimedOut }
             } catch {
-                if pendingCheck == nil { activeError = .raw(error.localizedDescription) }
+                guard pendingCheck == nil else { continue }
+                invalidateActiveReport()
+                switch error {
+                case let cliError as CLIExecutionError: activeError = cliError.bannerError
+                case ProcessRunnerError.timedOut: activeError = .cliTimedOut
+                case is DecodingError: activeError = .incompatibleReport
+                default: activeError = .raw(error.localizedDescription)
+                }
             }
         } while pendingCheck != nil
     }
@@ -405,18 +681,16 @@ final class CheckerService: ObservableObject {
             claudeResult = nil
         }
 
-        let decoded = try JSONDecoder().decode(PurityReport.self, from: data)
+        let decoded = try Self.decodeReport(data)
         let merged: PurityReport
         if let claudeResult {
             // C08/H02: 自定义代理优先覆盖 ALL_PROXY 传给 Python 与 WKWebView；
-            // HTTPS 代理、NO_PROXY 分流或未设自定义代理但存在环境变量代理时，标记 supplemental 独立展示
+            // HTTPS 代理、NO_PROXY、PAC 或环境变量代理与 WKWebView 路径不一致时标记 supplemental 独立展示
             let env = ProcessInfo.processInfo.environment
-            let hasEnvProxy = ["ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
-                .contains { !(env[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            let hasNoProxy = ["NO_PROXY", "no_proxy"]
-                .contains { !(env[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            let isHttpsProxy = proxy.lowercased().hasPrefix("https://")
-            let safariPathComparable = !hasNoProxy && !isHttpsProxy && (!proxy.isEmpty || !hasEnvProxy)
+            let sysBypass = proxy.isEmpty ? Self.readSystemProxyBypass() : nil
+            let safariPathComparable = Self.isSafariPathComparable(
+                report: decoded, customProxy: proxy, env: env, systemBypass: sysBypass
+            )
             let withSafari = Self.insertingClaudeProbe(claudeResult, into: decoded, comparable: safariPathComparable)
             if safariPathComparable {
                 do {
@@ -424,9 +698,9 @@ final class CheckerService: ObservableObject {
                     let recomputedData = try await Task.detached(priority: .userInitiated, operation: {
                         try Self.recomputeViaCLI(inputData: encoded, repoPath: configuredRepo)
                     }).value
-                    merged = try JSONDecoder().decode(PurityReport.self, from: recomputedData)
+                    merged = try Self.decodeReport(recomputedData, recomputing: withSafari)
                 } catch {
-                    NSLog("IPPurityBar recompute fallback: %@", error.localizedDescription)
+                    NSLog("IPPurityBar using local Safari fallback")
                     merged = Self.applyingClaudeProbe(claudeResult, to: decoded, l10n: l10n)
                 }
             } else {
@@ -451,22 +725,76 @@ final class CheckerService: ObservableObject {
         return merged
     }
 
+    /// CLI 可能在两次执行之间被切换。重算不能把 V3 结果降级，也不能改动检测目标。
+    nonisolated static func decodeReport(_ data: Data, recomputing input: PurityReport? = nil) throws -> PurityReport {
+        let report = try JSONDecoder().decode(PurityReport.self, from: data)
+        guard report.isV3 else {
+            guard input?.isV3 != true, [1, 2].contains(report.schemaVersion ?? 1),
+                  report.scoringVersion?.hasPrefix("3.") != true else { throw CLIExecutionError.incompatibleReport }
+            return report
+        }
+        let incompatible = CLIExecutionError.incompatibleReport
+        let targets = report.targetServices
+        guard report.scoringVersion?.hasPrefix("3.") == true, report.score == nil,
+              report.risk != nil, report.coverage != nil, !targets.isEmpty,
+              let services = report.services, Set(services.map(\.id)).count == services.count else { throw incompatible }
+        var checks = [String: CheckItem]()
+        for check in report.checks {
+            guard let id = check.checkId, !id.isEmpty, id == id.trimmingCharacters(in: .whitespacesAndNewlines),
+                  checks[id] == nil else { throw incompatible }
+            checks[id] = check
+        }
+        for target in targets {
+            guard let apiID = CheckClassification.primaryAPIID(for: target.id),
+                  let status = target.apiStatus, target.evidenceLevel != nil,
+                  target.advice != nil, target.speed != nil, target.regionPolicy != nil else { throw incompatible }
+            if report.verdict == "PASS" && status != "pass" { throw incompatible }
+            // 缺证的 UNKNOWN 可以缺少主 API。其它状态必须有对应的可比观测。
+            if status == "unknown" { continue }
+            guard let api = checks[apiID], api.hasEndpointEvidence, api.status == status,
+                  status != "pass" || api.meta?.httpStatus != nil else { throw incompatible }
+        }
+        if let input {
+            guard input.isV3, input.ipv4 == report.ipv4,
+                  report.clientChecks ?? [:] == input.clientChecks ?? [:], report.spur == input.spur,
+                  Set(input.targetServices.map(\.id)) == Set(targets.map(\.id)) else { throw incompatible }
+            for original in input.checks {
+                guard let id = original.checkId, let updated = checks[id],
+                      original.timing == updated.timing, original.latencyMs == updated.latencyMs else { throw incompatible }
+                guard let meta = original.meta, !meta.isEmpty else { continue }
+                // 出口/IPv6 状态会根据补测结果和地址重新派生。其余端点及风险库原始元数据应保留。
+                if id == "egress_ip" || id == "ipv6_leak" {
+                    guard updated.meta?.isEmpty == false, updated.meta?.ipSources == meta.ipSources
+                    else { throw incompatible }
+                } else if updated.meta != meta {
+                    throw incompatible
+                }
+            }
+        }
+        return report
+    }
+
     /// 构造带 claude_web_safari 补充证据的报告，交由 Python --recompute 统一评分与裁决
-    private static func insertingClaudeProbe(_ probe: ClaudeWebProbeResult, into report: PurityReport, comparable: Bool = true) -> PurityReport {
+    static func insertingClaudeProbe(_ probe: ClaudeWebProbeResult, into report: PurityReport, comparable: Bool = true) -> PurityReport {
         var newChecks = report.checks
         let safariIsChallenge = probe.reasonCode == "WEB_CHALLENGE" || (probe.status == "warn" && probe.summary.contains("人机验证"))
         let resolvedReason: String? = !probe.reasonCode.isEmpty
             ? probe.reasonCode
             : (safariIsChallenge ? "WEB_CHALLENGE" : nil)
         let resolvedLayer = comparable ? (probe.layer.isEmpty ? "L2" : probe.layer) : "supplemental"
-        let safariMeta = CheckMeta(httpStatus: probe.httpStatus, safariState: probe.safariState)
+        let safariMeta = CheckMeta(
+            httpStatus: probe.httpStatus,
+            regionDenied: probe.safariState == "region_denied" && resolvedReason == "WEB_ACCESS_DENIED" ? true : nil,
+            unexpectedStatus: probe.safariState == "unexpected_status" && resolvedReason == "PROBE_ERROR" ? true : nil,
+            safariState: probe.safariState
+        )
         let safariCheck = CheckItem(
             checkId: "claude_web_safari",
             name: "服务: Claude Web (Safari 内核)",
             status: probe.status,
             summary: probe.summary,
             details: comparable ? probe.details : "[独立路径，不参与评分] \(probe.details)",
-            penalty: comparable ? probe.penalty : 0,
+            penalty: comparable && !report.isV3 ? probe.penalty : 0,
             critical: false,
             reasonCode: resolvedReason,
             latencyMs: probe.latencyMs,
@@ -481,40 +809,76 @@ final class CheckerService: ObservableObject {
         } else {
             newChecks.append(safariCheck)
         }
-        return PurityReport(
-            proxyUsed: report.proxyUsed,
-            proxySource: report.proxySource,
-            schemaVersion: report.schemaVersion,
-            scoringVersion: report.scoringVersion,
-            assessmentMode: report.assessmentMode,
-            ipv4: report.ipv4,
-            country: report.country,
-            region: report.region,
-            city: report.city,
-            asn: report.asn,
-            isp: report.isp,
-            org: report.org,
-            ipType: report.ipType,
-            timezone: report.timezone,
-            ipv6: report.ipv6,
-            ipv6Country: report.ipv6Country,
-            score: report.score,
-            verdict: report.verdict,
-            verdictLabel: report.verdictLabel,
-            reasonCodes: report.reasonCodes,
-            dimensions: report.dimensions,
-            services: report.services,
-            coverage: report.coverage,
-            checks: newChecks,
-            recommendations: report.recommendations,
-            manualLinks: report.manualLinks,
-            elapsedMs: report.elapsedMs
-        )
+        var result = report
+        result.checks = newChecks
+        return result
+    }
+
+    /// 离线重算不可用时只合并可比的 Claude Web 证据。API、风险库与测速各自保留。
+    private static func applyingV3SafariFallback(_ report: PurityReport, l10n: L10n) -> PurityReport {
+        guard let check = report.checks.first(where: { $0.checkId == "claude_web_safari" }),
+              check.isComparable, check.status != "skip",
+              var services = report.services, let index = services.firstIndex(where: { $0.id == "claude" && $0.target })
+        else { return report }
+        var result = report
+        var reasons = result.reasonCodes ?? []
+        if !reasons.contains("RECOMPUTE_UNAVAILABLE") { reasons.append("RECOMPUTE_UNAVAILABLE") }
+        result.reasonCodes = reasons
+        result.verdictLabel = l10n.readinessLabel(result.verdict)
+        result.recommendations = []
+        if check.hasEndpointEvidence, check.meta?.regionDenied == true, let previous = result.usage?["account"] {
+            let restricted = previous.code == "restricted" ? previous.targets : []
+            let ids = report.targetServices.map(\.id).filter { $0 == "claude" || restricted.contains($0) }
+            result.usage?["account"] = UsageAdvice(code: "restricted", targets: ids)
+        }
+        // 回退时仅补充同一路径的浏览器异常，不能让较轻的建议覆盖原有受阻提示。
+        if let previous = result.usage?["browser"], check.status != "pass" {
+            let order = ["blocked", "challenge", "unexpected", "unverified", "slow", "responded"]
+            let code: String
+            if !check.hasEndpointEvidence { code = "unverified" }
+            else if check.reasonCode == "WEB_CHALLENGE" { code = "challenge" }
+            else if check.status == "fail" { code = "blocked" }
+            else { code = check.reasonCode == "SLOW_RESPONSE" ? "slow" : "unexpected" }
+            if let old = order.firstIndex(of: previous.code), let new = order.firstIndex(of: code), new <= old {
+                var ids = new == old ? previous.targets : []
+                if !ids.contains("claude_web_safari") { ids.append("claude_web_safari") }
+                result.usage?["browser"] = UsageAdvice(code: code, targets: ids)
+            }
+        }
+        // Safari 成功时也需标明未能重算。保留先前证据缺口，不在客户端自行升级建议。
+        guard ["warn", "fail"].contains(check.status) else { return result }
+        var service = services[index]
+        let reason = check.reasonCode ?? ""
+        if !reason.isEmpty && !service.reasonCodes.contains(reason) { service.reasonCodes.append(reason) }
+        if !reason.isEmpty && !reasons.contains(reason) { result.reasonCodes?.append(reason) }
+        var codes = service.detailCodes ?? []
+        let warning: String
+        if check.status == "fail" {
+            warning = CheckLocalization.transportFailCodes.contains(reason) ? "safari:network_error" : "safari:blocked"
+        } else {
+            warning = CheckLocalization.warningDetailCode(for: reason, layer: check.layer, scope: "safari")
+        }
+        if !codes.contains(warning) { codes.append(warning) }
+        service.detailCodes = codes
+        service.detail = CheckLocalization.renderDetailCodes(codes, latencyMs: service.latencyMs, l10n: l10n)
+        if service.status == "pass" {
+            service.status = "warn"
+            service.layer = check.layer ?? "L2"
+        }
+        if service.advice == "reachable" { service.advice = "caution" }
+        services[index] = service
+        result.services = services
+        if result.verdict == "PASS" {
+            result.verdict = "WARN"
+            result.verdictLabel = l10n.readinessLabel(result.verdict)
+        }
+        return result
     }
 
     /// D04/D07: 离线回退合并：忽略取消项；证据改变结论时清空旧分数与旧维度，避免展示失真分值
     static func applyingClaudeProbe(_ probe: ClaudeWebProbeResult, to report: PurityReport, l10n: L10n) -> PurityReport {
         let withSafari = insertingClaudeProbe(probe, into: report, comparable: true)
+        if report.isV3 { return applyingV3SafariFallback(withSafari, l10n: l10n) }
         let newChecks = withSafari.checks
         if probe.reasonCode == "PROBE_CANCELLED" {
             return withSafari
@@ -712,9 +1076,11 @@ final class CheckerService: ObservableObject {
         guard !ip.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(ip, forType: .string)
+        copyResetTask?.cancel()
         copiedIP = true
-        Task {
+        copyResetTask = Task {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
             self.copiedIP = false
         }
     }
@@ -807,12 +1173,14 @@ final class CheckerService: ObservableObject {
     enum CLIExecutionError: Error, LocalizedError {
         case cliNotFound
         case emptyOutput
+        case incompatibleReport
         case failed(exitCode: Int, detail: String)
 
         var bannerError: BannerError {
             switch self {
             case .cliNotFound: return .cliNotFound
             case .emptyOutput: return .cliEmptyOutput
+            case .incompatibleReport: return .incompatibleReport
             case .failed(let exitCode, let detail): return .cliFailed(exitCode: exitCode, detail: detail)
             }
         }

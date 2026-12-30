@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import IPPurityBar
 
@@ -65,5 +66,36 @@ final class ClaudeWebProbeTests: XCTestCase {
         XCTAssertEqual(state.timeout(ms: 8000).layer, "detector")
         state.response = response(451)
         XCTAssertEqual(state.timeout(ms: 8000).reasonCode, "WEB_ACCESS_DENIED")
+    }
+
+    @available(macOS 14.0, *)
+    @MainActor
+    func testProxyConfigRejectsAmbiguousCredentialsAndInvalidPorts() {
+        for invalid in [
+            "", "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:70000",
+            "https://127.0.0.1:7890", "socks4://127.0.0.1:1080",
+            "http://alice:123/xyz@127.0.0.1:7890", "http://alice:123?xyz@127.0.0.1:7890",
+            "http://alice:123#xyz@127.0.0.1:7890", "http://a@b@127.0.0.1:7890",
+            "http://127.0.0.1:7890\\bad", "http://[not-ipv6]:7890"
+        ] {
+            XCTAssertNil(ClaudeWebProbe.makeProxyConfig(from: invalid), invalid)
+        }
+        XCTAssertNotNil(ClaudeWebProbe.makeProxyConfig(from: "http://127.0.0.1:7890"))
+        XCTAssertNotNil(ClaudeWebProbe.makeProxyConfig(from: "http://:token123@127.0.0.1:7890"))
+        XCTAssertNil(ClaudeWebProbe.makeProxyConfig(from: "socks5://:token123@127.0.0.1:1080"))
+        XCTAssertNil(ClaudeWebProbe.makeProxyConfig(from: "socks5h://:token123@127.0.0.1:1080"))
+        XCTAssertNotNil(ClaudeWebProbe.makeProxyConfig(from: "socks5h://alice:123%2F456@127.0.0.1:1080"))
+        for ipv6Proxy in ["http://[::1]:7890", "socks5h://alice:123%2F456@[2001:db8::1]:1080"] {
+            XCTAssertNotNil(ClaudeWebProbe.makeProxyConfig(from: ipv6Proxy), ipv6Proxy)
+            guard let parsed = ClaudeWebProbe.parseProxyEndpoint(from: ipv6Proxy) else {
+                XCTFail("Expected parsed IPv6 proxy endpoint for \(ipv6Proxy)")
+                continue
+            }
+            if case .ipv6 = parsed.host {
+                // OK: 必须解析为 .ipv6 而非带方括号的 .name("[...]")
+            } else {
+                XCTFail("Expected .ipv6 host for \(ipv6Proxy), got \(parsed.host)")
+            }
+        }
     }
 }

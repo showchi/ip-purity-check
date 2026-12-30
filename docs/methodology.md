@@ -1,134 +1,168 @@
-# 测试项目、依据与 Agent 用户提醒
+# IP 纯净度与 AI 服务体检方法
 
-本文解释 `ip-purity-check` 的每一项测试**在测什么、依据是什么、为什么能反映网络是否适合 Codex / Claude / Antigravity 等 AI Agent**，以及工具本身的边界与避坑建议。
+v3.1 分别回答三个问题。服务在当前网络能走到哪一步？公开数据里有哪些 IP 风险信号？每个主探测的响应有多快？三项判断共用同一次观测。默认只做网络探测和已配置的风险查询，历史、客户端实测和 Spur 需分别开启。
 
----
+## 为什么 v2.1 会有 98 分却显示 FAIL？
 
-## 一、为什么单看“某一个欺诈分网站”不够？
+以四维分数 `100 / 95 / 100 / 100` 为例，旧版按 `35% / 30% / 25% / 10%` 加权得到 `98.5`，按旧版取整规则显示 `98`。HTTPS 查询源确认出口在旧版全局受限表内，又会单独触发关键失败。明细里的 `-40` 属于旧检查项字段，不会从加权分再减一次。查不到的风险库也可能留下满分。
 
-很多用户只打开一个查分站，看到“欺诈分 0”就认为绝对安全，但在使用 AI Agent 时依然遇到 **403、频繁人机验证、CLI 连不上、甚至账号风控**。原因在于 AI Agent 实际同时受 **4 层因素**影响：
+| v2.1 | v3.1 | 对使用者的影响 |
+| --- | --- | --- |
+| 服务可达 30% | 每个目标服务的 API 与辅助渠道状态 | 可直接区分 API 失败、网页质询和登录入口变慢 |
+| IP 信誉 35% | IP 风险等级、来源、有效数量及有条件的参考分 | 单库零分无法证明出口低风险 |
+| 网络质量 25% | 每个服务的冷连和热连分别标档 | 看得出首次连接慢、复用后流畅的差别，快速错误页不参与测速 |
+| 出口一致 10% | 地址是否相同、定位有无分歧、IPv6 可比性 | 同 IP 定位分歧不会被当成出口漂移，查不到 IPv6 时保留“未验证” |
+| 统一受限地区表、加权总分和关键失败 | 按产品比对地区，区分本次探测结果与账号使用建议 | 地区名单本身只触发提醒。明确的访问拒绝仍会按渠道报告 |
 
-1. **合规层**：出口国家/地区是否在服务官方支持列表内。
-2. **信誉层**：IP 是住宅/ISP 还是共享云机房/WARP？是否被公共库标为 Proxy/VPN 或近期有滥用举报？
-3. **泄漏层**：IPv4 走了代理，但 IPv6 / DNS / WebRTC 是否直连暴露了真实地区？
-4. **链路层**：目标平台（Web 端、推理 API、OAuth 登录回调）的真实连通性、延迟和 WAF 质询表现如何？
+例如香港出口下，OpenAI 的 `401` 和 Anthropic 的 `405` 可以是预期响应，Gemini 和 Antigravity 根路径的 `404` 仅能确认网关响应。若 Claude Web 单次遇到质询、Google 登录入口慢、只有一个风险库有效，整体为 `WARN`，IP 风险证据不足。是否能登录、发起对话、实际调用模型仍需另外验证。
 
-因此本工具把这 4 层拆成可独立归因的检查项并并发执行。
+## 1. 服务可用性
 
----
+### 测量范围
 
-## 二、逐项说明：测什么、依据与判断原理
+- **L1 网络**观察能否连接、完成 TLS、收到端点预期的 HTTP 响应。可用的主 API 证据包括明确的成功、异常或连接失败。
+- **L2 访问限制**记录本次收到的地区拒绝、人机质询、限流、服务故障等信号。每条检查只标出主导现象所在层。
+- **L3 账号与模型**默认未验证。HTTP 探测不带平台账号、会话或模型 Key。`/v1/models` 的结果不能覆盖 Codex 的所有登录方式和后端。显式启用 `--verify` 后单列客户端实测。
 
-### 1. 出口 IP 与地区合规性
-- **测试方法**：强制 IPv4（`curl -4`）并发请求主源 `https://ipinfo.io/json` 与分类补充源 `http://ip-api.com/json`，主源缺少 IP 或国家时再并发兜底 `https://ipwho.is/` 与 `https://api.ipify.org?format=json`，获取真实出口 IP、国家码、城市、ASN、组织名称与时区。
-- **判断依据**：
-  - 主流支持地区（`US`、`JP`、`SG`、`GB`、`DE`、`NL`、`CA`、`AU`、`KR`、`TW`、`FR`）判 `[PASS]`；
-  - 常见受限地区（`CN`、`HK`、`MO`、`RU`、`BY`、`IR`、`KP`、`SY`、`CU`、`VE`）：若由 **HTTPS 源** 确认则判 `[FAIL]`（关键项，扣 40 分，`COUNTRY_RESTRICTED`）；若仅由 **明文 HTTP 源**（如 `ip-api.com`）报告则降权为 `[WARN]`（扣 15 分，非关键项，`COUNTRY_UNVERIFIED_HTTP`），不单独判 `FAIL`；
-  - HTTPS 出口查询源不允许重定向到 HTTP。ipwho.is 返回 `success` 字段时仅接受布尔值 `true`，缺少该字段时仍校验 IP 和国家码。
-  - 多源返回不同 IP 或不同国家时，禁止跨 IP 合并属性并标记冲突（`IP_SOURCE_MISMATCH`）；
-  - 其余非主流地区判 `[WARN]`（扣 6 分，提醒人工确认目标平台支持列表）；
-  - 所有 IP 查询源均失败时，若至少一个目标服务可达，出口项为 `WARN`，并附各源报错详情。只有所选服务的核心 API 全部明确发生传输故障，且没有目标 HTTP 响应证据时，才将出口项判为关键 `FAIL`（扣 40 分）。仅有辅助端点超时、代理认证或探测能力不足时，出口项为 `UNKNOWN`。已确认的核心 API 失败仍独立决定总评。
-- **为什么有效**：即使你的 IP 干净、延迟极低，只要出口落在 `HK` 等受限地区，OpenAI / Claude 等服务仍会直接拦截或超时（实测中 HK 节点即为 `10/100 FAIL`）。
+| 服务 | 主 API，无鉴权 GET | 预期状态 | 辅助渠道 |
+| --- | --- | --- | --- |
+| Codex | `https://api.openai.com/v1/models` | 200、401 | `https://chatgpt.com/` |
+| Claude | `https://api.anthropic.com/v1/messages` | 200、401、405 | `https://claude.ai/`，macOS 可额外用临时 WKWebView 访问 |
+| Gemini | `https://generativelanguage.googleapis.com/` | 200、404 | `https://accounts.google.com/` |
+| Antigravity | `https://cloudcode-pa.googleapis.com/` | 200、404 | `https://daily-cloudcode-pa.googleapis.com/` 接受 200、404，另与 Gemini 共用 Google OAuth |
 
-### 2. IP 类型判定（住宅/ISP vs 机房 IDC vs Proxy/VPN）
-- **测试方法**：交叉 `ip-api.com` 的 `hosting` / `proxy` / `mobile` 字段与 ASN/ISP 关键词表（AWS、Oracle、Akamai/Linode、G-Core Labs、Cloudflare、DigitalOcean、Vultr 等）。
-- **判断依据（v2.1 轻权重静态属性，适配代理用户定位）**：
-  - `isp/residential` / `mobile`：`[PASS]`（0 扣分）
-  - `hosting`（机房/云厂商段）：`[WARN]`（信誉维度内扣 8 分，`HOSTING_NETWORK`）
-  - `proxy/vpn`（被公共库标为代理/VPN）：`[WARN]`（信誉维度内扣 12 分，`PROXY_TAGGED`）
-  - `unknown`（未能识别）：`[UNKNOWN]`（0 扣分，标注 `ASN_UNKNOWN`）
-- **为什么有效**：AI 平台对“大量未知用户共用同一云厂商或 WARP 出口”最为敏感。公共库标为 `proxy/vpn` 的 IP 通常同时出现在商业风控情报里。
+这些预期值是本工具对指定路径和方法采用的探测规则。`401` 可表示需要凭据，`405` 可表示 GET 方法不适用。网关根路径 `404` 不代表业务接口可以调用。Web 和 OAuth 接受 200、301、302、303、307、308，传输未完成的响应单独处理。访问登录首页无法验证 OAuth 回调或令牌刷新。
 
-### 3. IPv6 泄漏检测
-- **测试方法**：强制 IPv6（`curl -6`）优先请求 `https://v6.ipinfo.io/json`（超时 4s）；遇到非 200 HTTP 响应（如部分机房段触发 `HTTP 406`）时自动回退独立源 `https://api6.ipify.org?format=json`。
-- **判断依据（v2.1）**：
-  - 无 IPv6 出口 → `[PASS]`（无泄漏风险）；
-  - 有 IPv6 且与 IPv4 国家一致 → `[PASS]`；
-  - 有 IPv6 但国家信息缺失 → `[UNKNOWN]`（`IPV6_UNVERIFIED`，不误判为一致）；
-  - 有 IPv6 且与 IPv4 **国家不一致** → `[WARN]`（扣 15 分，非关键项，`IPV6_COUNTRY_MISMATCH`）。
-- **为什么有效**：不少代理客户端只接管了 IPv4，浏览器或 CLI 却优先走了本地直连的 IPv6，导致目标平台直接看到你的真实地区，造成“明明开了代理还是被判地区不符”。
+`services[].probe_scope` 按探测路径区分 `api` 和 `gateway`，即便网关返回 200 也只确认网关响应。`expected_response` 表示完整且符合预期的主探测响应，包含仅因总耗时过长而告警的响应。四个目标都符合预期时，首屏分别统计接口和网关。Google 账号入口只发一次，耗时按网页请求理解。
 
-### 4. 目标 AI Agent 服务并发探测（无需 API Key）
+当服务状态为 `pass` 且主探测仅确认网关响应时，终端显示 `[GATE]`，菜单栏显示“仅网关”。告警、失败和未确认仍显示各自的状态。该标记仅用于服务行，JSON 的 `services[].status`、总判定和退出码保持原有规则。客户端实测结果单列。
 
-| 探测端点 | 类型 | 覆盖场景 | 通过条件 |
-| :--- | :--- | :--- | :--- |
-| `https://chatgpt.com/` | Web | ChatGPT 网页登录与对话 | `200/3xx` 且 `< 3s` |
-| `https://api.openai.com/v1/models` | API | Codex / OpenAI API | `200/400/401/404/405` 且 `< 2.5s` |
-| `https://claude.ai/` | Web | Claude 网页端与账号登录 | `200/3xx` 且 `< 3s`（未触发 CF 质询） |
-| `https://api.anthropic.com/v1/messages` | API | Claude Code / Anthropic API | `200/400/401/404/405` 且 `< 2.5s` |
-| `https://generativelanguage.googleapis.com/` | API | Gemini API | `200/400/401/404/405` 且 `< 2.5s` |
-| `https://cloudcode-pa.googleapis.com/` | API | Antigravity 控制面 API | `200/400/401/404/405` 且 `< 2.5s` |
-| `https://daily-cloudcode-pa.googleapis.com/` | API | Antigravity Daily API | `200/400/401/404/405` 且 `< 2.5s` |
-| `https://accounts.google.com/` | Web | Google OAuth 登录回调 | `200/3xx` 且 `< 3s` |
+### 本机客户端实测
 
-> **Antigravity 说明**：Antigravity 使用 `cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com`，与普通 Gemini API 不同。无鉴权探测只能确认**网络可达、延迟和分流是否正确**；“Google 账号归属地区是否合规”需登录后才能判定。
+`--verify codex,claude,gemini,antigravity` 只启动点名的本机客户端。各名称依次对应 [Codex CLI](https://developers.openai.com/codex/noninteractive/)、[Claude Code](https://code.claude.com/docs/en/cli-reference)、[Gemini CLI](https://geminicli.com/docs/cli/headless/) 和 [Antigravity CLI 的 agy](https://antigravity.google/docs/cli/headless/)。这是一项可能产生费用的主动操作。重复名称去重，所选客户端须在 `--services` 目标内。默认检测、macOS 定时刷新和离线重算均不会启动这些程序。
 
-- **为什么不带 Key 返回 `401/404/405` 也算 PASS？**  
-  因为这些状态码证明你的 TCP/TLS/代理/地区**已经成功穿过平台边缘防火墙到达业务鉴权层**；如果被地区限制、代理丢包、TLS 重置或 Cloudflare 拦截，你根本拿不到业务层的 `401/405`，而是会收到超时、`TLS connect error`、`403` 或 `cf-mitigated: challenge`。
-- **延迟、限流与异常状态码**：API 探测 `>= 2.5s` 或 Web 探测 `>= 3s` 判 `[WARN]`（扣 3 分，`SLOW_RESPONSE`）；`HTTP 429` 判 `[WARN]`（扣 4 分，`SERVICE_RATE_LIMITED`，不降低 IP 信誉）；`HTTP 5xx` 判 `[WARN]`（扣 4 分，`SERVICE_UNAVAILABLE`，不降低 IP 信誉）；其余非预期状态码判 `[WARN]`（扣 4 分，`PROBE_ERROR`）。
-- **代理认证**：HTTP 407 或 CONNECT 认证失败时，单项提示 `PROXY_AUTH_REQUIRED`（L1，WARN）。代理响应时间不计入目标 API 延迟或超时，也不补足目标覆盖。缺少核心 API 证据且无已确认关键失败时，总评为 `UNKNOWN`。
-- urllib 按 CONNECT 返回的 407 状态码识别代理认证，兼容空白和自定义原因短语。
-- **冲突证据**：未命中代理认证或明确挑战时，若 HTTP 429 或 5xx 的完整 JSON 在有效错误字段中包含明确的地区拒绝码（如 `error.code = unsupported_country`），按地区拒绝判定。普通文字、示例数据或截断 JSON 保留限流或服务异常结论。
-- curl 与可比的 Safari 探测合计最多覆盖一个 Claude Web 端点。设备离线、探测器异常等本地告警保留在报告中，不能补足 Web 覆盖。
-- 重算保留原始检查记录，汇总与建议按原因码归属处理。Antigravity Daily 使用 API 类原因码，Google OAuth 和 Claude Safari 使用 Web 类原因码。
-- **地区错误解析**：JSON 超过解析预算且未能确认地区拒绝时，核心 API 标为 `UNKNOWN`，辅助端点（包括 Antigravity Daily）标为 `WARN`。两者均记录 `PROBE_ERROR`，不补足端点覆盖。urllib 读取中断时保留已收到的 HTTP 状态、响应头和可恢复的正文，已确认的地区拒绝、限流和服务异常仍按对应规则判断。
-- 重算会根据 IPv6 地址与国家重新判断可比观测。已取消或标记为 `supplemental` 的 IPv6 检查保持原标记，不计入一致性评分。
-- **服务分层（L1 / L2 / L3）**：当前工具仅验证 **L1 网络可达性** 与已取得证据的 **L2 访问限制/质询**，不验证 L3 账号登录权限与实际模型推理调用（如 Antigravity `404` 明确标注“仅网关可达，未验证地区/账号资格”）。
-- **Cloudflare 质询识别（已针对 `curl` 指纹做降权优化）**：检测响应头 `cf-mitigated: challenge` 及页面特征（如 `Just a moment...`、`challenge-platform`）。
-  - **默认 `curl` 模式下**：由于 `claude.ai` 等站点对非浏览器 TLS/HTTP2 指纹（JA3/JA4）极其敏感，连干净出口也经常触发质询。因此工具将其判定为 **`[WARN]`（仅扣 2 分）**，明确标注 `[curl 指纹]`，避免“假阳性固定扣分”掩盖节点本身 API 表现优异的事实。
-  - **可选 `curl_cffi` 浏览器 TLS 指纹模式下**（用户按需 `pip install curl_cffi`，非强制依赖）：若模拟浏览器 TLS 指纹后仍触发 Cloudflare 质询，则判定为 **`[FAIL]`（扣 10 分）**。
-  - **真实拦截不受影响**：超时、`TLS connect error`、非 Cloudflare 质询的 `403` / `451` / `unsupported_country` 在任何模式下都保持 **`[FAIL]`**。
-  - **macOS 菜单栏 App 增强**：`IPPurityBar` 会额外使用临时 `WKWebView`（Safari 内核，`.nonPersistent()`）对 `claude.ai` 做只读探测，并**同时保留 `curl` 与 `WKWebView` 双证据**（不删除原有 `claude_web` 检测项，也不粗暴覆盖 `claude_api` 自身的 `warn`/`fail`）；未设置自定义代理时，macOS 13 及以上均执行探测。设置自定义代理时，macOS 13 跳过探测，macOS 14 及以上仅支持带端口的 `http` 和 `socks5` 代理。Safari 探测也接受 `socks5h`，按 `socks5` 配置处理，不保证与 curl 的 DNS 解析行为一致。自定义 `https` 代理会显式记录为 `skip`，其他不支持的协议或无效配置也跳过探测，避免直连结果误判。详见 [macOS 客户端说明](../macos/README.md)。
+每个客户端在独立的空临时目录运行一次，要求只回复一个随机短串，不使用工具或访问文件。按服务顺序执行，每个客户端最长等待 45 秒。`--timeout` 控制 HTTP 探测。工具只传递必要的环境变量和相应客户端的认证配置，不传风险库密钥。客户端可能使用本机登录状态、配置、扩展或钩子，也可能自行记录会话或重试。请仅在信任本机客户端及其配置时开启。代理变量不能保证客户端与 HTTP 探测走同一出口。
 
-### 5. 可选第三方风险库（AbuseIPDB / Scamalytics / IPQS）
-- 详见 [api-keys.md](api-keys.md)。有 IPv4 时按有效查询结果计分，未配置的库标为 `[SKIP]`。缺少 IPv4 时不发送风险库请求，仍记录已配置的库和未查询原因。
-- AbuseIPDB 的举报次数必须为非负整数。IPQS 的成功标志及返回的风险标志必须为布尔值。格式错误或单库异常记为 `DATA_QUALITY`，不计入成功查询数。
+只有进程正常退出、结构化输出表示成功、最终回答精确匹配本轮短串，才记录 `verified`。实测仅说明该本机配置下这一次回答成功。报告只保留 `client_checks` 中的状态和含启动的总耗时，不写入提示词、回复或原始报错。未安装、超时、版本不兼容、失败或回答不匹配都提示复核。结果无法单独归因于 IP、地区、额度或账号，也不能覆盖独立的主探测失败。
 
----
+### 如何处理异常
 
-## 三、v2.1 四维综合评分与结论阈值
+- 代理 407、客户端能力不足、设备离线、探测器异常不能补足目标端点覆盖。核心 API 缺证时显示 `unknown`。已取消和独立路径 `supplemental` 记录不参与裁决。
+- 响应头 `cf-mitigated: challenge` 和页面特征用于识别质询。普通命令行 Web 质询给提示，浏览器 TLS 模拟下仍遇质询则记录该渠道失败。API 质询属于当前 API 请求受阻。[Cloudflare 对支持客户端的说明](https://developers.cloudflare.com/cloudflare-challenges/reference/supported-browsers/)解释了命令行客户端的局限。一次请求无法推断日常浏览器的验证频率。
+- 403、451 或明确地区拒绝判该渠道失败。仅凭 403 无法判断是地区、WAF 还是其他访问控制。JSON 中的有效错误字段能确认地区拒绝时优先于普通 429、5xx，包括某些表面上属于预期状态的响应。
+- 429、5xx 分别提示限流或服务异常，其他非预期状态也给出提示。这些响应不计入速度，也不直接计为 IP 滥用。超时、DNS、TLS 和连接重置等明确传输故障单列。
+- 收到 HTTP 状态但传输中断时尽量保留确定证据。响应超出解析预算且缺少明确结论时，主 API 为 `unknown`，辅助端点为 `warn`，均不补足覆盖。
+- API 总耗时达到 2500 ms、Web 达到 3000 ms 会提示响应慢。速度另按下面的计时口径计算。
 
-评分引擎输出 `schema_version: 2` / `scoring_version: "2.1"`，将检测划分为四个独立维度，**任一维度不可计算时不重分配权重**（总分输出 `null`）：
+`services[].api_status` 表示主 API 观测，`status` 综合当前服务的各网络渠道。Web、OAuth、Daily 或可比的 Safari 补测失败最多将已通过的主 API 所属服务标为 `warn`。两次 Claude Web 探测合计只覆盖一个 Web 渠道。Google OAuth 请求一次，结果分别展示在相关服务。`evidence_level` 表示有效渠道覆盖，`full` 也可包含确定的失败。
 
-| 维度 | 权重 | PASS 最低门槛 | 说明 |
-| :--- | :---: | :---: | :--- |
-| `reputation`（IP 信誉） | 35% | 70 | 静态网络属性 + 去重组合的风险库情报（`top + 0.25 * second`，上限 45） |
-| `services`（服务可达） | 30% | 80 | 仅统计 `--services` 目标服务，共享端点（如 `google_oauth`）不重复计分 |
-| `network`（网络质量） | 25% | 60 | 基于核心 API 传输失败比例、冷连均延平滑 Apdex、尾延迟毛刺与同连接热复用均延 |
-| `consistency`（出口一致） | 10% | 80 | 多源 IP/国家冲突与 IPv4/IPv6 一致性 |
+### 地区与账号建议
 
-### 测量精准度与网络质量刻度（v2.1）
-- **两波并发隔离**：先以最多 4 路干净并发探测核心 API（启用同进程 `curl -K -` `next` 连接复用热测速，并通过 `curl -w` 拆解 `TCP / TLS / TTFB / 热连`），再并发探测 IPv4/IPv6 与其余 Web 端点，避免并发冷握手风暴自我抬高延迟。
-- **`network` 维度评分**：
-  - 传输失败按观测比例扣分（`100 × 失败数 / 观测数`，全部超时归 `0`）；
-  - 冷连均延连续分段线性扣分（`≤500ms` 满分，`500→900ms` 扣 `0→18`，`900→1500ms` 扣 `18→42`，`1500→2500ms` 扣 `42→65`，`2500→4000ms` 扣 `65→75`，`>4000ms` 封顶扣 `75`）；
-  - 尾延迟毛刺惩罚（最慢核心 API `>1500ms` 扣 `6`、`>2200ms` 扣 `12`，捕捉 TCP SYN 丢包重传）；
-  - 真实复用连接（`reused == true`）的热连均延底噪扣分（`≤250ms` 扣 `0`，`250→500ms` 扣 `0→10`，`500→1000ms` 扣 `10→22`，`1000→1500ms` 扣 `22→25`，`>1500ms` 封顶扣 `25`）。
-- **速度档位分层**：按 `network` 维度分同步展示直观速度档位——`极速`（≥90）、`流畅`（80–89）、`偏慢`（60–79）、`卡顿`（<60）。
-- **网络短板软封顶（木桶约束）**：四维分数按整数百分比加权后统一除以 100 取整；当 `network < 60`（卡顿）时，综合分施加软封顶 `min(加权分, max(58, network + 24))`，防止其余长板把明显卡顿节点拉回 85+，同时保留 58 分下限避免单纯偏慢误杀为 `< 55 FAIL`。
+`services[].region_policy` 使用仓库内的[地区快照](../src/ip_purity_check/regions.py)，附 `source`、`checked_at` 和 `basis`。截至 2026-12-30，各产品独立比对。
 
-评估模式（`assessment_mode`）：`basic`（未配置可选风险库，本身不触发 `WARN`）、`enriched`（已配置且全部成功）、`partial`（已配置但部分查询失败/数据异常，限制推荐结论为 `WARN`）。
+| 产品与官方依据 | 香港示例 | 适用边界 |
+| --- | --- | --- |
+| [OpenAI ChatGPT 和 API](https://help.openai.com/en/articles/7947663-chatgpt-and-openai-api-supported-countries-and-territories) | 未列入 | 用于 Codex 对应的 OpenAI 网络与地区提示 |
+| [Anthropic Claude](https://www.anthropic.com/legal/supported-regions) | 未列入 | 包含官网说明的受支持国家的属地和依附地区 |
+| [Google AI Studio / Gemini API](https://aistudio.google.com/docs/available-regions) | 未列入 | 仅对应这项 API 产品 |
+| [Google Antigravity](https://antigravity.google/docs/faq/) | 列入 | 还需核对 Google 账号关联地区、账号类型等资格，`basis=account` |
 
-- **`PASS`（退出码 `0`）**：必要证据完整、综合分 ≥ 80、全部适用维度达标、无关键失败与重要警告。
-- **`WARN`（退出码 `0`）**：综合分 55–79，或任一适用维度低于门槛、`assessment_mode == "partial"`、存在重要提示。
-- **`FAIL`（退出码 `2`）**：命中已确认关键失败（保留原始综合分，不强压至 54），或证据充分且综合分 < 55。关键失败仅针对当前 `--services` 所选的目标服务及 HTTPS 确认的受限地区。
-- **`UNKNOWN`（退出码 `3`）**：缺少必要证据（有效 IPv4 / 国家 / 目标核心 API）且无已确认关键失败。
+`supported` 表示候选地区全部在列，`unsupported` 表示全部未列入。需要可信的主地区和一致的 IPv4。结果有分歧、缺少可信地区、国家代码未知或仅凭国家码无法处理的地区例外会显示 `unknown`。名单是离线快照，新政策需要更新快照。按域名分流时，IP 查询出口可能与实际访问某项服务的出口不同。请结合服务的实际响应和最新官方条款判断。
 
----
+`services[].advice` 依次考虑主 API 失败 `blocked`、地区风险 `policy_risk`、该产品证据不全 `unverified`、其他产品内告警 `caution` 和网络可达 `reachable`。同一 IP 的定位分歧、共享标记和风险库缺口由总体结论和 IP 信誉区提示。若候选地区均在所选产品的支持名单内，默认合并显示地区信息。若各产品结果不同，分别列出地区提示。`--verbose` 可展开每项的地区和连接耗时。
 
-## 四、已知局限（诚实说明）
+`usage` 从所选服务和本次有效观测生成。每项用 `code` 表示当前最需要关注的情况，`targets` 标出相关产品或端点。完整依据保留在 `checks`、`risk` 和 `services` 中。
 
-1. **`curl` TLS 指纹比真实浏览器更严格**：部分节点在 `curl` 下访问 `claude.ai` 会触发 Cloudflare 质询，但在真实 Chrome/Safari 里可能只是无感过盾或偶发弹盾。**所以 `Claude Web` 弹盾应结合实际浏览器体验交叉判断**，不要把它当成唯一一票否决项。
-2. **终端脚本测不到浏览器 WebRTC 泄漏**：若用于新号注册/登录，建议打开报告末尾附带的 `BrowserLeaks` 链接补检一次。
-3. **DNS 泄漏未做主动多域探测**：后续如需增强，可考虑增加自建或公开 DNS 回显检测。
-4. **单次测速有波动**：云厂商/国际出口链路会受晚高峰波动影响，建议选定候选节点后隔时段复测一次。
+| 字段 | 适用范围 | 示例 |
+| --- | --- | --- |
+| `usage.agent` | 主探测、客户端实测、第二次请求和 Daily 的异常，以及网关范围和响应速度 | `cold_slow` 配合 `["antigravity"]` 提醒首次连接偏慢。仅选择网关产品时，`gateway_only` 只列出还未实测的服务，全部客户端实测通过可显示 `client_verified` |
+| `usage.browser` | 所选网页、Google 账号入口和可比的 Safari 补测 | `challenge` 配合 `["claude_web"]` 指向具体端点。查看其 `client_mode` 可区分 curl 和浏览器探测 |
+| `usage.account` | 服务地区限制、出口可信度、信誉及共享信号 | `observe` 建议继续观察稳定性和共享情况，无法据此评估未来封控概率 |
 
----
+## 2. IP 纯净度与出口证据
 
-## 五、给 AI Agent 用户的核心提醒（避坑清单）
+先查询 `ipinfo.io` 和 `ip-api.com`，必要时以 `ipwho.is`、`api.ipify.org` 补充。出口检查的 `meta.ip_sources` 保存有效来源、IPv4 和国家代码。分别判断地址和地区，明文 HTTP 来源不能单独确认地址或地区。
 
-1. **长期固定 > 盲目追 0 分**：同一个国家、同一个节点稳定用几个月，远比今天用 0 分美国、明天切新加坡、后天跳韩国安全得多。频繁切换国家是触发账号风控和二步验证的常见诱因。
-2. **区分“浏览器代理”和“终端/桌面代理”**：装了浏览器扩展**不会**让 Codex CLI、Claude Code、Antigravity 等终端或桌面进程自动走代理。务必开启 **TUN 模式** 或在终端配置 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`。
-3. **关注 `Google OAuth` 而不只是 `API`**：很多工具实测中推理 API 通畅（< 1s），但 `accounts.google.com` 超时（> 8s），这会直接卡死登录和 Token 刷新。
-4. **远离万人骑 WARP / 超低价共享出口**：如实测中连续遇到的 `104.28.x.x` Cloudflare WARP 出口，不仅被公共库标为 `Proxy/VPN`，在 Claude 侧还可能直接出现 `TLS connect error` 或频繁弹盾。
-5. **保持分流出口一致**：避免“登录/OAuth 走美国、推理 API 走日本、网页端走新加坡”。AI 相关域名尽量收敛到同一个选定的代理策略组。
+| 本次观测 | v3.1 处理 |
+| --- | --- |
+| 同一 IPv4，US 与 CA | 提示 `GEO_DISAGREEMENT`，保留该 IP 的信誉证据。当前四份地区快照的两个候选均在列 |
+| 同一 IPv4，US 与 HK | 保留两个候选，Codex、Claude、Gemini 的地区结论待核实。Antigravity 两地均在列，账号资格另查 |
+| 不同 IPv4 | 提示 `IP_SOURCE_MISMATCH`。不能确定实际服务路径，地区待核实，不能仅凭低分认定出口低风险 |
+| HTTPS 确认 IP，地区缺失 | 可展示该 IP 的信誉，地区待核实，核心覆盖缺一项或更多 |
+| 旧报告只有来源冲突标记 | 保留不确定性，不能从自由文本推断是否为同一地址 |
+
+IPv6 用 `curl -6` 查询 `v6.ipinfo.io`，收到非 200 时可回退到 `api6.ipify.org`。探测超时、无法比较国家或缺少能力都记为未验证。IPv4 有多个候选地区时，IPv6 只匹配其中一个仍然未验证，全部不匹配才提示地区冲突并限制信誉证据等级。工具没有主动验证浏览器 WebRTC、DNS、所有应用的分流或真实共享人数。
+
+### 风险等级与参考分
+
+`risk.observation` 仅总结有效库中的举报、风险分和标记，取值为 `no_alert`、`warning`、`high` 或 `unavailable`。例如出口地址可确认、网络属性无警告、两库未提示异常而第三家额度不足时，报告显示“暂未发现明显风险”和“证据完整度 部分（2/3）”。对应的 `risk.observation` 为 `no_alert`，`risk.evidence_level` 为 `partial`，`risk.level` 仍为 `unknown`。没有有效记录时明确提示缺少证据。
+
+`2/3` 表示三个风险库中有两个返回了有效结果。即使三库都有结果，若无法确认出口归属，证据完整度仍为“部分”。缓存项来自先前的查询，连续复用不会增加独立查询次数。`--verbose` 列出各库结果和缓存观测时间。`risk.network_types` 按来源保留网络属性。`risk.sharing` 只反映 IPQS 是否提示共享，缺失时为 `unknown`，未标记也不能证明独享。运营商名称推断出的 `isp/residential` 只表示 ISP 倾向。
+
+| `risk.level` | v3.1 判断规则，按表中顺序 |
+| --- | --- |
+| `critical` | 至少两个有效风险库分别报告高危 |
+| `high` | 一个有效风险库报告高危 |
+| `elevated` | 有风险库警告、历史举报，或检测到机房、代理、Tor 出口或匿名隧道 |
+| `low` | 三库均有有效低风险结果，出口可归属且无已知 IPv6 冲突，网络类型为普通 ISP 倾向或移动网络 |
+| `unknown` | 其余情况，现有证据不足以确认低风险 |
+
+风险库的独立阈值见[可选风险库配置](api-keys.md)。多个来源可能相关，等级仅用于排查优先级。`high` 或 `critical` 会提示复核风险库并谨慎使用主力账号，不会凭空生成网络失败。
+
+只有 `low`、Scamalytics 和 IPQS 两项欺诈分都小于 20 且 IPQS 未提示可能共享时，才计算 `risk.score = 100 - max(两项欺诈分)`。20 沿用两库中更窄的低分范围。AbuseIPDB 的置信分、历史举报、标记等用于判级，不参加数值平均。其他情况为 `null`。终端仅在 `--verbose` 的 IP 纯净度明细中显示信誉参考分。可能共享会单独告警，不能据此认定存在滥用。参考分不能解释为账号安全概率，也不能承诺不会弹验证或封控。
+
+`coverage.reputation_succeeded` 是有效库数，`risk.providers_total` 固定为 3，`coverage.reputation_configured` 是已配置库数。`assessment_mode` 表示配置和查询情况。未配置为 `basic`，已配置且均成功为 `enriched`，有查询失败为 `partial`。只配置一个库且成功也可为 `enriched`，此时风险证据仍为 `partial`。成功观测可复用 12 小时，见[缓存细节](api-keys.md)。
+
+## 3. 每个服务的网络速度
+
+先并发探测四个主 API，再探测 Web、OAuth、Daily 和 IP 信息。`curl` 在同一进程请求主 API 两次。冷连为首次请求，热连要求后一次确实复用连接。`urllib` 回退可用总耗时，缺少的连接复用证据会明确标注。
+
+- 冷连必须有预期、完整的响应和有效正计时。优先采用 TTFB，缺失时回退到总耗时。TCP、TLS、TTFB 为诊断项，不能简单相加。
+- 热连只使用相同口径的正计时，要求 `reused=true`、`warm_exit_code=0`、`warm_http_status` 符合对应端点的预期，且没有 `warm_reason_code` 拒绝或质询等异常。重连、超时、错误、缺证均排除。第二次明确失败时会额外提醒复测。
+- 仅冷连有效时标明“仅冷连”，冷连无效时不给速度分。网关响应时间无法代替首个模型 token 时间、生成吞吐率或整段会话稳定性。
+
+v3.1 在终端和菜单栏分别展示 `cold_tier` 和 `warm_tier`。以下为本工具采用的延迟刻度。首屏范围按计时口径分组，缺测时标出有效项数。例如热连仅 1 项可用时，显示“热连 306ms 流畅（1/4）”。
+
+| 阶段 | 极速 | 流畅 | 偏慢 | 卡顿 |
+| --- | ---: | ---: | ---: | ---: |
+| 冷连 | ≤500 ms | 501–900 ms | 901–1500 ms | >1500 ms |
+| 热连 | ≤250 ms | 251–500 ms | 501–1000 ms | >1000 ms |
+
+JSON 继续保留每个主探测的 `speed.score` 以兼容 v3.0。100 减去以下各项后用 Python 的 `round` 取整并限制在 0–100。相邻点之间线性插值，范围外取最近端点。
+
+| 项目 | 时间 ms → 减分 |
+| --- | --- |
+| 冷连 | 500 → 0，900 → 18，1500 → 42，2500 → 65，4000 → 75 |
+| 冷连额外延迟 | 超过 1500 加 6，超过 2200 改为加 12 |
+| 有效热连 | 250 → 0，500 → 10，1000 → 22，1500 → 25 |
+
+任一阶段卡顿或该服务兼容分低于 60 时会触发慢响应提示。服务速度和客户端实测耗时分别展示。
+
+### 本机探测历史
+
+CLI 每次加 `--history` 才会记录和汇总，默认文件为 `~/.local/state/ip-purity-check/history.sqlite3`。若 `XDG_STATE_HOME` 为绝对路径则用它替换 `~/.local/state`。macOS 菜单栏使用[单独的应用历史](../macos/README.md)。两端都最多保留最近 30 天、1000 次观测，以先达到者为准。历史不修改本次判定。
+
+`--history` 默认只列汇总和出现连接失败、质询、异常 HTTP 响应或第二次请求异常的端点。`--history --verbose` 展开全部端点与计时分布。`--history --json` 始终包含完整统计。单独使用 `--verbose` 不启用历史。
+
+若本次所选网页入口连续至少两次出现质询，浏览器建议会注明探测客户端和连续次数，并提示优先确认日常浏览器是否也反复要求验证。不同端点和客户端分别统计，例如 curl 的四次质询不会计入 Safari。`--history --json` 的 `recommendations` 同步说明连续次数，`usage`、风险等级和整体判定仍取决于本次证据。`--recompute` 重新生成不带历史次数的建议。
+
+- **观察跨度**在当前 IPv4 有至少两条可比记录时显示，按同配置下该 IP 的末次与首次观测时间差计算（`history.last - history.first`）。不足一分钟显示秒，满一分钟保留到整分钟。这段时间可能有观测间隔或出口切换，不能据此认定持续在线。
+- **出口变化**只比较评估版本、代理模式、代理身份和代理绕过配置一致的可归属样本（macOS 系统代理包含端口、协议映射、绕过列表与 PAC 状态摘要）。相邻有效观测之间分别统计 IP、ASN、国家变化。同一 IPv4 的定位分歧不计入国家变化，单独记录候选地区 `geo_candidates` 和截至本次、候选集合相同的连续次数 `geo_streak`。相同代理配置仍可能有分流。
+- **缺少可比定位**的次数保存在 `history.geo_missing_runs`，只统计同配置、当前 IPv4 下既无已确认国家又无候选地区的记录。本次有定位分歧时，摘要注明这类记录的数量。旧记录中已确认的国家仍参与比较，缺失的候选地区不做回填。
+- **请求计数**只统计当前 IPv4 的所选端点，区分探测客户端。连接失败率分母是可比首次请求数，质询率分母是其中收到响应的请求数。完整的非预期 HTTP 状态也算收到响应。第二次请求异常另列。取消、独立补测、探测器错误、不可用的残缺响应和代理认证失败不参与。共享的 Google 账号入口每轮只计一次。
+- **异常响应**按访问被拒、限流、服务异常和其他非预期响应分别列出记录的次数，存入 `endpoints[].response_errors`。符合主探测预期的网关 404 不计异常。旧版 CLI 样本缺少异常类型，不推算旧次数。
+- **小样本**按各自分母判断。分母不足 20 时只显示次数，满 20 再显示百分比。`challenge_streak` 从本次沿同配置历史向前统计，端点漏测、客户端或 IP 切换、没有质询都会打断连续计数。`16/16` 表示 16 次可比的首次请求均收到响应，其中可能含质询或拒绝。`Claude Web (curl) 2/2` 只说明这两次探测遇到质询，无法推断日常浏览器的账号验证频率或封控概率。
+- **历史均值**在当前 IP 有至少两次记录时显示。`timing_means` 仅使用同一主探测同时有效的冷连和热连，按客户端及首字节或总耗时分组，每对等权，均值四舍五入到毫秒。两轮各四项有效时共有 8 对。当次速度范围仍只取当次探测。
+- **逐端点分布**分别统计冷连和热连、首字节和总耗时的有效样本数和中位数。只有冷连有效时仍保留该冷连样本。每组至少 20 个样本后，P95 取升序第 `ceil(0.95 × n)` 项。
+- **本地存储**包含观测时间、明文 IPv4、ASN、可确认的国家或分歧候选地区、脱敏代理配置的摘要、端点与客户端代码、结果标记和有效计时。CLI 不会把客户端提示词、账号回答或风险库密钥存入历史。POSIX 系统要求应用目录和文件仅当前用户可读写。文件不可用时仅提示历史不可用。不再使用时可在程序退出后删除该历史文件。
+
+## 4. 汇总、退出码和重算
+
+`coverage.core_passed/core_total` 统计有效 IPv4、国家、可用的出口检查和每个所选主 API 的**证据覆盖**。例如四个主 API 都得到确定结果时，覆盖可以是 7/7，其中仍可能有 403。
+
+1. 任一所选主 API 明确连接失败或受阻，返回 `FAIL`，退出码 2。
+2. 否则缺少核心证据，返回 `UNKNOWN`，退出码 3。
+3. 否则有任一所选服务给出地区限制、待核实或谨慎建议，或有定位分歧、IPv6 地区不一致、可能共享、风险库证据不完整等全局提示，返回 `WARN`，退出码 0。
+4. 其余返回 `PASS`，退出码 0。未配置风险库或 IPv6 探测未验证本身不会让网络通过变成失败。
+
+`--recompute` 按输入协议重建服务状态、风险、速度、建议和链接。v3.0 与 v3.1 的输入均使用 v3.1 规则，需要明确的 `services[].target`，或用 `--services` 指定目标。保留结构合法的客户端和 Spur 观测，不执行任何客户端或新查询。旧总分、展示文案和历史汇总不参与新判定。`checks[].penalty` 在 v3 输出为 0。旧版调用方可使用实时参数 `--schema-version 2`。v1、v2 及未标协议的旧报告沿用 v2.1 四维规则，含旧版地区关键失败与网络软封顶。两个版本的结果不可横向平均。

@@ -8,11 +8,13 @@ from .models import (
     ALL_TARGET_SERVICES,
     DIMENSION_PASS_THRESHOLDS,
     DIMENSION_WEIGHTS,
+    EXPECTED_API_STATUSES,
     REPUTATION_CHECK_IDS,
     SERVICE_ENDPOINTS_MAP,
     CheckResult,
     CoverageInfo,
     DimensionScore,
+    ServiceSpeed,
     TRANSPORT_FAIL_CODES,
     has_endpoint_evidence,
     has_usable_result,
@@ -254,8 +256,15 @@ def score_network(
     if total_observed == 0:
         return DimensionScore(score=None, status="unknown", evidence_level="none", reason_codes=reasons or ["PROBE_ERROR"])
 
-    # 1. 传输失败按观测比例重罚（全部失败归 0，单目标失败归 0）
-    penalty = 100.0 * timeouts / total_observed
+    dim_score = _latency_score(latencies, warm_latencies, timeouts)
+    dim_status = _status_from_score(dim_score, DIMENSION_PASS_THRESHOLDS["network"])
+    evidence_level = "full" if total_observed == len(api_ids) else "partial"
+    return DimensionScore(score=dim_score, status=dim_status, evidence_level=evidence_level, reason_codes=reasons)
+
+
+def _latency_score(latencies: List[int], warm_latencies: List[int], timeouts: int = 0) -> int:
+    """沿用 v2.1 延迟曲线。v3 仅传入该服务可比较的有效样本。"""
+    penalty = 100.0 * timeouts / (len(latencies) + timeouts)
 
     if latencies:
         # 2. 冷连接均延平滑分段扣分（500ms 覆盖优质专线与美西物理下限，500-2500ms 拉开梯度）
@@ -279,10 +288,60 @@ def score_network(
             ((250.0, 0.0), (500.0, 10.0), (1000.0, 22.0), (1500.0, 25.0)),
         )
 
-    dim_score = _clamp_score(100.0 - penalty)
-    dim_status = _status_from_score(dim_score, DIMENSION_PASS_THRESHOLDS["network"])
-    evidence_level = "full" if total_observed == len(api_ids) else "partial"
-    return DimensionScore(score=dim_score, status=dim_status, evidence_level=evidence_level, reason_codes=reasons)
+    return _clamp_score(100.0 - penalty)
+
+
+def has_expected_response(api: Optional[CheckResult]) -> bool:
+    """响应慢仍可达。计时和业务验证单独判断。"""
+    if not has_endpoint_evidence(api):
+        return False
+    meta = api.meta or {}
+    return ((api.status, api.reason_code) in (("pass", ""), ("warn", "SLOW_RESPONSE"))
+            and meta.get("http_status") in EXPECTED_API_STATUSES.get(api.id, ())
+            and not any(meta.get(k) for k in ("region_denied", "partial_response", "incomplete_response",
+                                              "unexpected_status", "invalid_response")))
+
+
+def _phase_tier(ms: int, *, warm: bool) -> str:
+    """复用原延迟曲线的三个分界点，分别给出冷连、热连档位。"""
+    bounds = (250, 500, 1000) if warm else (500, 900, 1500)
+    return ("fast", "smooth", "slow", "sluggish")[sum(ms > bound for bound in bounds)]
+
+
+def assess_speed(api: Optional[CheckResult]) -> ServiceSpeed:
+    """每个主 API 独立评级。保留异常耗时供诊断，不将拒绝、错误或重连视为有效热样本。"""
+    if api is None or not has_endpoint_evidence(api):
+        return ServiceSpeed(reason_codes=["NO_API_EVIDENCE"])
+    if not has_expected_response(api):
+        return ServiceSpeed(reason_codes=["NO_VALID_RESPONSE"])
+    timing = api.timing or {}
+    expected = EXPECTED_API_STATUSES.get(api.id, ())
+    ttfb = timing.get("ttfb_ms")
+    metric = "ttfb" if ttfb and ttfb > 0 else "total"
+    cold = ttfb if metric == "ttfb" else timing.get("total_ms") or api.latency_ms
+    warm = None
+    reasons: List[str] = []
+    code, rc = timing.get("warm_http_status"), timing.get("warm_exit_code")
+    if timing.get("warm_reason_code") or rc not in (None, 0) or (code is not None and code not in expected):
+        reasons.append("WARM_PROBE_FAILED")
+    elif code is None or rc is None:
+        reasons.append("WARM_UNVERIFIED")
+    elif timing.get("reused") is not True:
+        reasons.append("WARM_NOT_REUSED")
+    else:
+        value = timing.get("warm_ttfb_ms" if metric == "ttfb" else "warm_ms")
+        if value is not None and value > 0:
+            warm = value
+        else:
+            reasons.append("WARM_UNVERIFIED")
+    if cold is None or cold <= 0:
+        return ServiceSpeed(reason_codes=["NO_VALID_TIMING", *reasons])
+    return ServiceSpeed(
+        score=_latency_score([cold], [warm] if warm is not None else []),
+        metric=metric, cold_ms=cold, warm_ms=warm,
+        cold_tier=_phase_tier(cold, warm=False), warm_tier=_phase_tier(warm, warm=True) if warm else None,
+        evidence_level="full" if warm is not None else "partial", reason_codes=reasons,
+    )
 
 
 def score_consistency(

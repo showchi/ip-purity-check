@@ -355,7 +355,7 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
                let obj = try? JSONSerialization.jsonObject(with: data) {
                 jsonParsed = true
                 if Self.jsonHasRegionDenial(obj) {
-                    return result("fail", "WEB_ACCESS_DENIED", 12, "被地区或策略拦截", "region_denied")
+                    return result("fail", "WEB_ACCESS_DENIED", 12, "服务明确拒绝该地区", "region_denied")
                 }
             } else if code != 403 && code != 451 {
                 return result("warn", "PROBE_ERROR", 0, "JSON 响应不完整或无法解析", "json_invalid", "detector")
@@ -378,13 +378,13 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
         if code == 403 || code == 451 ||
             (!jsonParsed && ["app unavailable", "not available in your country", "access denied", "error 1020"]
                 .contains(where: { content.contains($0) })) {
-            return result("fail", "WEB_ACCESS_DENIED", 12, "被地区或策略拦截", "region_denied")
+            return result("fail", "WEB_ACCESS_DENIED", 12, "访问被拒", "access_denied")
         }
         guard !trimmedText.isEmpty else {
             return result("warn", "PROBE_ERROR", 0, "未能确认目标页面状态", "empty_page", "detector")
         }
         guard code == 200 else {
-            return result("warn", "PROBE_ERROR", 4, "主文档状态异常", "unexpected_status")
+            return result("warn", "PROBE_ERROR", 4, "主文档状态异常", "unexpected_status", "L1")
         }
         // X08: 正常访问但导航耗时达到 V2.0 Web 慢响应阈值 (3000ms) -> SLOW_RESPONSE
         if ms >= 3000 {
@@ -407,22 +407,56 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
     }
 
     @available(macOS 14.0, *)
-    private static func makeProxyConfig(from raw: String) -> ProxyConfiguration? {
+    static func parseProxyEndpoint(from raw: String) -> (scheme: String, host: NWEndpoint.Host, port: NWEndpoint.Port, user: String?, password: String?)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              let url = URL(string: trimmed),
-              let host = url.host,
-              let portInt = url.port,
+              !trimmed.contains(where: \.isWhitespace), !trimmed.contains("\\"),
+              let separator = trimmed.range(of: "://"),
+              let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              let rawHost = comps.host, !rawHost.isEmpty,
+              !rawHost.contains(where: { "*/?#@\\".contains($0) || $0.isWhitespace }),
+              let portInt = comps.port, (1...65535).contains(portInt),
               let portU16 = UInt16(exactly: portInt),
               let port = NWEndpoint.Port(rawValue: portU16)
         else {
             return nil
         }
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
-        let scheme = (url.scheme ?? "").lowercased()
+        if let auth = trimmed.firstIndex(of: "@") {
+            guard auth == trimmed.lastIndex(of: "@"), auth > separator.upperBound,
+                  !trimmed[separator.upperBound..<auth].contains(where: { "/?#".contains($0) }),
+                  comps.user != nil || comps.password != nil
+            else {
+                return nil
+            }
+        }
+        let host: NWEndpoint.Host
+        if rawHost.hasPrefix("[") || rawHost.hasSuffix("]") {
+            guard rawHost.hasPrefix("["), rawHost.hasSuffix("]") else { return nil }
+            let unbracketed = String(rawHost.dropFirst().dropLast())
+            guard let ipv6 = IPv6Address(unbracketed) else { return nil }
+            host = .ipv6(ipv6)
+        } else {
+            host = NWEndpoint.Host(rawHost)
+        }
+        return (scheme, host, port, comps.user, comps.password)
+    }
+
+    @available(macOS 14.0, *)
+    static func makeProxyConfig(from raw: String) -> ProxyConfiguration? {
+        guard let parsed = parseProxyEndpoint(from: raw) else {
+            return nil
+        }
+        let endpoint = NWEndpoint.hostPort(host: parsed.host, port: parsed.port)
         var proxyConfig: ProxyConfiguration
-        switch scheme {
+        let username = parsed.user ?? ""
+        let password = parsed.password ?? ""
+        switch parsed.scheme {
         case "socks5", "socks5h":
+            // RFC 1929 要求 SOCKS5 用户名长度为 1..255 字节；空用户名+密码不可静默丢弃凭据发起无认证连接
+            if username.isEmpty && !password.isEmpty {
+                return nil
+            }
             proxyConfig = ProxyConfiguration(socksv5Proxy: endpoint)
         case "http":
             proxyConfig = ProxyConfiguration(httpCONNECTProxy: endpoint)
@@ -433,8 +467,8 @@ final class ClaudeWebProbe: NSObject, WKNavigationDelegate {
             // 不认识的协议（如 socks4）返回 nil，跳过 WKWebView 覆盖避免误判
             return nil
         }
-        if let username = url.user, !username.isEmpty {
-            proxyConfig.applyCredential(username: username, password: url.password ?? "")
+        if !username.isEmpty || !password.isEmpty {
+            proxyConfig.applyCredential(username: username, password: password)
         }
         return proxyConfig
     }

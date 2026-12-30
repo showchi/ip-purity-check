@@ -171,7 +171,8 @@ struct ReportDetailGroups {
         let allowLegacyLatencyFallback = (report.schemaVersion ?? 1) < 2
         var validLatencies: [Int] = []
         var validWarmLatencies: [Int] = []
-        for item in netAPIs {
+        // V3 只展示由引擎统一口径后的逐服务测速，避免将失败响应或不同指标平均在一起。
+        for item in netAPIs where !report.isV3 {
             guard let ms = CheckClassification.validNetworkLatencyMs(
                 for: item,
                 allowLegacyFallback: allowLegacyLatencyFallback
@@ -284,6 +285,10 @@ enum CheckClassification {
         return primaryAPINames.contains(item.name)
     }
 
+    static func primaryAPIID(for serviceID: String) -> String? {
+        primaryAPIIds.first { endpointToServices[$0]?.contains(serviceID) == true }
+    }
+
     static func serviceIds(for item: CheckItem) -> [String] {
         if let cid = item.checkId, let svcs = endpointToServices[cid] {
             return svcs
@@ -303,6 +308,10 @@ enum CheckClassification {
         default:
             return []
         }
+    }
+
+    static func serviceIds(forEndpointID id: String) -> [String] {
+        endpointToServices[id] ?? []
     }
 
     /// 与 Python score_network 口径对齐：仅统计取得端点响应的延迟，排除传输失败、取消探测和本地/代理错误。
