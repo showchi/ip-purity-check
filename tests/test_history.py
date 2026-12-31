@@ -16,6 +16,69 @@ from test_v31 import history_sample, observe
 
 
 class HistoryTests(TestCase):
+    def test_recent_challenges_survive_one_clean_response_but_not_expiry_or_client_change(self):
+        from ip_purity_check.history import record_history
+        from ip_purity_check.guidance import web_challenge_advice
+        with TemporaryDirectory() as root, patch.dict(os.environ, {"XDG_STATE_HOME": root}, clear=True), \
+                patch("ip_purity_check.history.time.time", return_value=1_798_602_980) as now:
+            challenged, restored = history_sample(1), history_sample(1, challenge=False)
+            for _ in range(19):
+                record_history(challenged)
+            original = deepcopy(restored.usage)
+            restored.history = record_history(restored)
+            self.assertEqual(restored.usage, original)
+            self.assertIn("本次未触发", web_challenge_advice(restored))
+            self.assertIn("19/20", web_challenge_advice(restored))
+            self.assertIn("19/20", cli.format_report(restored, False).split("各服务探测")[0])
+            self.assertEqual(restored.history["reputation_counts"], {"abuseipdb": 1, "scamalytics": 1})
+            self.assertIn("信誉观测去重后", cli.format_report(restored, False, verbose=True))
+            other = deepcopy(restored)
+            next(c for c in other.checks if c.id == "claude_web").client_mode = "browser-tls"
+            other.history = record_history(other)
+            self.assertEqual(web_challenge_advice(other), "")
+            now.return_value += 7 * 86400 + 1
+            restored.history = record_history(restored)
+            self.assertEqual(web_challenge_advice(restored), "")
+
+    def test_recent_windows_compare_expected_responses_and_valid_timings_separately(self):
+        from dataclasses import asdict
+        from ip_purity_check.history import record_history
+        with TemporaryDirectory() as root, patch.dict(os.environ, {"XDG_STATE_HOME": root}, clear=True):
+            first, second = history_sample(0), history_sample(3)
+            for _ in range(20):
+                record_history(first)
+            for _ in range(19):
+                record_history(second)
+            data = asdict(second)
+            next(c for c in data["checks"] if c["id"] == "openai_api")["meta"]["response_issue"] = "origin"
+            current = cli.recompute_report_from_dict(data)
+            current.history = record_history(current)
+            by_id = {r["endpoint"]: r for r in current.history["endpoints"]}
+            api = by_id["openai_api"]
+            self.assertEqual((api["attempts"], api["responses"]), (40, 40))
+            self.assertEqual(api["response_errors"], {"PROBE_ERROR": 1})
+            self.assertEqual(api["recent"]["expected_responses"], 19)
+            self.assertEqual(api["previous"]["expected_responses"], 20)
+            self.assertEqual(api["recent"]["timings"]["ttfb"]["cold"], {"n": 19, "median": 812, "p95": None})
+            self.assertEqual(by_id["google_gemini_api"]["recent"]["expected_responses"], 20)
+            text = cli.format_report(current, False, verbose=True)
+            for phrase in ("近 7 天", "预期响应 19/20", "较前期 -5 个百分点", "P50 785ms",
+                           "P95 785ms", "较前期 P50 +42ms", "网关"):
+                self.assertIn(phrase, text)
+
+    def test_reputation_timestamps_must_be_valid_and_not_future_or_expired(self):
+        from ip_purity_check.history import record_history
+        with TemporaryDirectory() as root, patch.dict(os.environ, {"XDG_STATE_HOME": root}, clear=True), \
+                patch("ip_purity_check.history.time.time", return_value=1_798_602_980):
+            sample = history_sample(1)
+            providers = {c.id: c for c in sample.checks}
+            providers["ipqs"].meta = {"observed_at": 1_798_602_970}
+            providers["abuseipdb"].meta["observed_at"] = 1_798_602_981
+            providers["scamalytics"].meta["observed_at"] = 1_798_602_980 - 31 * 86400
+            self.assertEqual(record_history(sample)["reputation_counts"], {})
+            providers["abuseipdb"].meta["observed_at"] = 1_798_602_970
+            self.assertEqual(record_history(sample)["reputation_counts"], {"abuseipdb": 1})
+
     def test_four_runs_explain_why_only_two_locations_are_comparable(self):
         import sqlite3
         from ip_purity_check.history import record_history
@@ -263,7 +326,8 @@ class HistoryTests(TestCase):
             self.assertEqual(resumed["geo_missing_runs"], 1)
             # 增加一条旧版已确认国家的记录，不应把它计入缺少可比定位的次数。
             with closing(sqlite3.connect(dbfile)) as db, db:
-                db.execute("INSERT INTO probes SELECT ts-60,version,path,ip,asn,'US',samples,NULL "
+                db.execute("INSERT INTO probes(ts,version,path,ip,asn,country,samples,geo_candidates) "
+                           "SELECT ts-60,version,path,ip,asn,'US',samples,NULL "
                            "FROM probes WHERE geo_candidates IS NULL")
             known = record_history(first)
             self.assertEqual(known["geo_missing_runs"], 1)

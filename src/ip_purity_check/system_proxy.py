@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import subprocess
 import sys
@@ -13,6 +14,47 @@ from urllib.parse import urlsplit
 
 SYSTEM_MACOS_SOURCE = "system (macOS)"
 SYSTEM_MACOS_PAC_SOURCE = "system (macOS PAC)"
+PROBE_ROUTES = ("system_proxy", "system_bypass", "configured_proxy", "no_proxy",
+                "default", "direct", "pac_skipped", "webkit_system", "webkit_custom")
+
+
+def probe_route(url: str, proxy: str, direct: bool, source: str) -> str:
+    """记录本次选用的请求设置。代理软件内部的分流和实际出口不可从这里推断。"""
+    if direct:
+        return "system_bypass" if source == SYSTEM_MACOS_SOURCE else "direct"
+    if source == SYSTEM_MACOS_PAC_SOURCE:
+        return "pac_skipped"
+    if not proxy:
+        return "default"
+    host = (urlsplit(url).hostname or "").lower()
+    for item in os.environ.get("no_proxy", os.environ.get("NO_PROXY", "")).split(","):
+        rule = item.strip().lower().lstrip(".")
+        if rule and (rule in ("*", host) or host.endswith("." + rule)):
+            # 各传输库的 NO_PROXY 匹配规则不同，只作可能绕过提示。
+            return "no_proxy"
+    return "system_proxy" if source == SYSTEM_MACOS_SOURCE else "configured_proxy"
+
+
+def failed_at_proxy(proxy: str, error: str) -> bool:
+    """仅接受 curl 明确报告连接失败的主机及端口，不泛化 curl 7。"""
+    match = re.match(
+        r"^curl: \(7\) Failed to connect to (?:(\[[^\]]+\]|[^\s:]+):|(\S+) port )(\d+)\b",
+        error,
+        re.I,
+    )
+    if not match or not proxy:
+        return False
+    try:
+        dest = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        host = (match[1] or match[2]).strip("[]").lower()
+        target = dest.hostname or ""
+        try:
+            same_host = ipaddress.ip_address(host) == ipaddress.ip_address(target)
+        except ValueError:
+            same_host = target == host
+        return same_host and dest.port is not None and str(dest.port) == match[3]
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)

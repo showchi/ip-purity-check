@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ip_purity_check import cli, system_proxy
-from test_v31 import observe
+from test_v31 import history_sample, observe
 
 
 FLCLASH_SCUTIL = """<dictionary> {
@@ -289,6 +289,130 @@ class SystemProxyPriorityAndIntegrationTests(unittest.TestCase):
         self.assertEqual(replayed["proxy_source"], "system (macOS)")
         self.assertTrue(any("macOS 系统代理" in item for item in replayed["recommendations"]))
 
+    def test_route_selected_per_endpoint_and_specific_proxy_connection_failure(self):
+        from dataclasses import replace
+        cfg = system_proxy._parse_scutil_proxy(FLCLASH_SCUTIL)
+        for bypass, failed_host, route, attributed in (
+            (True, "api.openai.com", "system_bypass", False),
+            (False, "api.openai.com", "system_proxy", False),
+            (False, "127.0.0.1", "system_proxy", True),
+        ):
+            calls = {}
+            def respond(url, proxy, direct, *args, **kwargs):
+                calls[url] = (proxy, direct)
+                if "api.openai.com" in url:
+                    port = 7890 if failed_host == "127.0.0.1" else 443
+                    return cli.HttpResponse(False, error=f"curl: (7) Failed to connect to {failed_host} port {port}: Connection refused",
+                                            error_type="CONNECT_REFUSED", client_mode="curl")
+                if "v6.ipinfo.io" in url:
+                    return cli.HttpResponse(True, 200, body='{"ip":"2001:db8::8","country":"JP"}')
+                if "ipinfo.io" in url:
+                    return cli.HttpResponse(True, 200, body='{"ip":"198.51.100.10","country":"JP","org":"AS64510 JP ISP"}')
+                if "ip-api.com" in url:
+                    return cli.HttpResponse(True, 200, body='{"status":"success","query":"198.51.100.10","countryCode":"JP"}')
+                return cli.HttpResponse(True, 200, latency_ms=200, client_mode="curl")
+
+            rules = ("private-bypass.invalid",) + (("api.openai.com",) if bypass else ())
+            with self.subTest(route=route, failure=failed_host), patch.dict(os.environ, {}, clear=True), \
+                    patch.object(cli, "has_browser_tls_client", return_value=False), \
+                    patch.object(cli, "http_get", side_effect=respond):
+                r = cli.run_all_checks(cfg.https_proxy, "system (macOS)", False, 1, use_cache=False,
+                                       system_proxy=replace(cfg, exceptions=rules))
+                self.assertEqual(calls["https://api.openai.com/v1/models"],
+                                 ("", True) if bypass else (cfg.https_proxy, False))
+                self.assertEqual(calls["https://api.anthropic.com/v1/messages"], (cfg.https_proxy, False))
+                by_id = {c.id: c for c in r.checks}
+                self.assertEqual(by_id["openai_api"].meta.get("probe_route"), route)
+                self.assertEqual(by_id["claude_api"].meta.get("probe_route"), "system_proxy")
+                self.assertEqual(by_id["openai_api"].meta.get("proxy_connection_failed", False), attributed)
+                self.assertEqual(r.verdict, "FAIL")
+                self.assertEqual(any("代理端口连接失败" in t for t in r.recommendations), attributed)
+                self.assertEqual("绕过系统代理" in cli.format_report(r, False, verbose=True), bypass)
+                self.assertNotIn("private-bypass.invalid", json.dumps(asdict(r)))
+                replay = cli.recompute_report_from_dict(asdict(r))
+                self.assertEqual(replay.recommendations, r.recommendations)
+                self.assertEqual([c.meta for c in replay.checks], [c.meta for c in r.checks])
+
+    def test_bypass_prevents_region_and_account_inference_only_for_affected_targets(self):
+        for route, endpoint, affected in (
+            ("system_bypass", "openai_api", ["codex"]),
+            ("no_proxy", "google_oauth", ["gemini", "antigravity"]),
+        ):
+            with self.subTest(route=route):
+                base = asdict(history_sample(3, country="US", partial=False,
+                                             challenge=False, ipqs={"shared_connection": False}))
+                base.update(proxy_used="http://127.0.0.1:7890", proxy_source="system (macOS)")
+                next(c for c in base["checks"] if c["id"] == endpoint)["meta"]["probe_route"] = route
+                report = cli.recompute_report_from_dict(base)
+                self.assertEqual([s.id for s in report.services if s.region_policy.status == "unknown"], affected)
+                self.assertTrue(all(s.expected_response for s in report.services))
+                self.assertEqual(report.usage["account"].code, "route")
+                self.assertEqual(report.verdict, "WARN")
+                self.assertIn("代理分流", report.verdict_label)
+                clean = cli.recompute_report_from_dict(base, ("claude",))
+                self.assertEqual(clean.verdict, "PASS")
+                self.assertEqual(clean.usage["account"].code, "observe")
+                self.assertEqual(clean.risk, report.risk)
+                self.assertFalse(any("绕过" in r for r in clean.recommendations))
+
+    def test_ip_lookup_only_bypass_keeps_reputation_but_never_assigns_its_region_to_services(self):
+        from dataclasses import replace
+        cfg = system_proxy._parse_scutil_proxy(FLCLASH_SCUTIL)
+        for lookup in ("ipinfo.io", "ipwho.is"):
+            def respond(url, proxy, direct, *args, **kwargs):
+                if "v6.ipinfo.io" in url:
+                    return cli.HttpResponse(False, error_type="TLS_FAILURE")
+                if "ipinfo.io" in url or "ipwho.is" in url:
+                    if lookup not in url:
+                        return cli.HttpResponse(True, 406)
+                    self.assertEqual((proxy, direct), ("", True))
+                    return cli.HttpResponse(True, 200, body='{"ip":"198.51.100.10","country":"CN","country_code":"CN"}')
+                if "ip-api.com" in url or "ipify.org" in url:
+                    return cli.HttpResponse(True, 403)
+                self.assertEqual((proxy, direct), (cfg.https_proxy, False))
+                return cli.HttpResponse(True, 200, latency_ms=120, body="{}", client_mode="curl")
+
+            with self.subTest(lookup=lookup), patch.dict(os.environ, {}, clear=True), \
+                    patch.object(cli, "has_browser_tls_client", return_value=False), \
+                    patch.object(cli, "http_get", side_effect=respond):
+                report = cli.run_all_checks(cfg.https_proxy, "system (macOS)", False, 1, use_cache=False,
+                                            system_proxy=replace(cfg, exceptions=(lookup,)))
+                self.assertEqual(report.country, "CN")
+                self.assertTrue(all(s.expected_response for s in report.services))
+                self.assertTrue(all(s.region_policy.status == "unknown" for s in report.services))
+                self.assertEqual(report.usage["account"].code, "route")
+                self.assertIn("PROXY_ROUTE_EXCEPTION", report.reason_codes)
+                self.assertNotIn("EGRESS_UNVERIFIED", report.risk.reason_codes)
+                source = next(c for c in report.checks if c.id == "egress_ip").meta["ip_sources"][0]
+                self.assertEqual(source.get("probe_route"), "system_bypass")
+                self.assertEqual(cli.recompute_report_from_dict(asdict(report)), report)
+                self.assertIn("IP 查询绕过系统代理", cli.format_report(report, False))
+                self.assertIn(lookup + " · 绕过系统代理", cli.format_report(report, False, verbose=True))
+
+    def test_failed_at_proxy_matches_ipv4_and_ipv6_curl_errors(self):
+        for proxy, error, expected in (
+            ("http://127.0.0.1:7890", "curl: (7) Failed to connect to 127.0.0.1 port 7890 after 0 ms: Could not connect to server", True),
+            ("http://127.0.0.1:7890", "curl: (7) Failed to connect to 127.0.0.1:7890; Connection refused", True),
+            ("http://[::1]:7890", "curl: (7) Failed to connect to ::1 port 7890 after 0 ms: Could not connect to server", True),
+            ("http://[::1]:7890", "curl: (7) Failed to connect to [::1] port 7890 after 0 ms: Could not connect to server", True),
+            ("http://[::1]:7890", "curl: (7) Failed to connect to [::1]:7890; Connection refused", True),
+            ("http://[0:0:0:0:0:0:0:1]:7890", "curl: (7) Failed to connect to ::1 port 7890 after 0 ms: Could not connect to server", True),
+            ("http://[::1]:7890", "curl: (7) Failed to connect to ::1 port 7891 after 0 ms: Could not connect to server", False),
+            ("http://[::1]:7890", "curl: (7) Failed to connect to ::2 port 7890 after 0 ms: Could not connect to server", False),
+            ("http://[::1]:7890", "curl: (7) Failed to connect to api.openai.com port 443 after 10 ms: Could not connect to server", False),
+            ("http://[::1]:7890", "curl: (7) Failed to connect to ::1:7890; Connection refused", False),
+        ):
+            with self.subTest(proxy=proxy, error=error):
+                self.assertEqual(system_proxy.failed_at_proxy(proxy, error), expected)
+
+    def test_reject_conflicting_proxy_failure_and_http_response(self):
+        data = asdict(observe("US"))
+        api = next(c for c in data["checks"] if c["id"] == "openai_api")
+        api.update(status="fail", layer="L1", reason_code="CONNECT_REFUSED",
+                   meta={"probe_route": "system_proxy", "proxy_connection_failed": True, "http_status": 407})
+        with self.assertRaisesRegex(ValueError, "proxy_connection_failed"):
+            cli.recompute_report_from_dict(data)
+
     def test_refused_system_proxy_and_pac_recommendations(self):
         base = asdict(observe("US"))
         base["proxy_used"] = "http://127.0.0.1:7890"
@@ -296,7 +420,8 @@ class SystemProxyPriorityAndIntegrationTests(unittest.TestCase):
         api = next(c for c in base["checks"] if c["id"] == "openai_api")
         api.update(status="fail", reason_code="CONNECT_REFUSED", layer="L1", meta={"error": "CONNECT_REFUSED"})
         refused = cli.recompute_report_from_dict(base)
-        self.assertTrue(any("代理端口拒绝连接" in r and "--direct" in r for r in refused.recommendations))
+        self.assertFalse(any("代理端口" in r for r in refused.recommendations))
+        self.assertTrue(any("拒绝连接的位置" in r for r in refused.recommendations))
 
         pac_data = asdict(observe("US"))
         pac_data["proxy_used"] = "none"
@@ -310,7 +435,8 @@ class SystemProxyPriorityAndIntegrationTests(unittest.TestCase):
                           client_checks={"codex": {"status": "verified", "elapsed_ms": 500}})
         v6_report = cli.recompute_report_from_dict(v6_refused)
         self.assertIn("IPV6_COUNTRY_MISMATCH", v6_report.reason_codes)
-        self.assertTrue(any("代理端口拒绝连接" in r for r in v6_report.recommendations))
+        self.assertTrue(any("拒绝连接的位置" in r for r in v6_report.recommendations))
+        self.assertFalse(any("代理端口" in r for r in v6_report.recommendations))
         self.assertTrue(any("--verify 已临时注入" in r for r in v6_report.recommendations))
         pac_v6 = cli.recompute_report_from_dict(dict(pac_data, ipv6="2001:db8::9", ipv6_country="GB"))
         self.assertIn("IPV6_COUNTRY_MISMATCH", pac_v6.reason_codes)

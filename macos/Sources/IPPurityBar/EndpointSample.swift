@@ -17,6 +17,8 @@ struct EndpointSample: Codable, Equatable {
     let warmMs: Int?
     var secondFailed: Bool?
     var unexpectedStatus: Bool?
+    var expectedResponse: Bool?
+    var responseIssue: String?
 
     private static let reasons: Set<String> = CheckLocalization.transportFailCodes.union([
         "API_ACCESS_DENIED", "API_CHALLENGE", "WEB_ACCESS_DENIED", "WEB_CHALLENGE", "WEB_OK",
@@ -30,6 +32,8 @@ struct EndpointSample: Codable, Equatable {
         var seen: Set<String> = []
         return report.checks.compactMap { item in
             guard let id = item.checkId, item.reasonCode != "PROBE_CANCELLED",
+                  item.meta?.partialResponse != true, item.meta?.incompleteResponse != true,
+                  item.meta?.invalidResponse != true,
                   ["pass", "warn", "fail", "unknown"].contains(item.status) else { return nil }
             let ids = CheckClassification.serviceIds(forEndpointID: id)
             // OAuth 同时服务 Gemini 与 Antigravity，但一次请求只生成一条观测。
@@ -40,8 +44,10 @@ struct EndpointSample: Codable, Equatable {
             if let reason = timing?.warmReasonCode, !reasons.contains(reason) {
                 timing?.warmReasonCode = nil
             }
-            let speed = CheckClassification.isPrimaryAPI(item) && item.hasEndpointEvidence && item.status != "fail"
-                ? targets.first { ids.contains($0.id) }?.speed : nil
+            let primary = CheckClassification.isPrimaryAPI(item) ? targets.first { ids.contains($0.id) } : nil
+            let issue = item.meta?.responseIssue.flatMap { ["origin", "content"].contains($0) ? $0 : nil }
+            let speed = item.hasEndpointEvidence && item.status != "fail" && primary?.expectedResponse != false
+                && issue == nil ? primary?.speed : nil
             return EndpointSample(
                 endpointID: id, serviceIDs: ids,
                 clientMode: ["curl", "browser-tls", "urllib", "webkit"].contains(client) ? client : "unknown",
@@ -50,10 +56,10 @@ struct EndpointSample: Codable, Equatable {
                 reasonCode: item.reasonCode.flatMap { reasons.contains($0) ? $0 : nil },
                 httpStatus: item.meta?.httpStatus, latencyMs: item.latencyMs, timing: timing,
                 speedMetric: (speed?.metric).flatMap { ["ttfb", "total", "none"].contains($0) ? $0 : nil },
-                coldMs: speed?.coldMs, warmMs: speed?.warmMs,
+                coldMs: speed?.coldMs, warmMs: speed?.reusedMs,
                 secondFailed: speed?.reasonCodes.contains("WARM_PROBE_FAILED"),
-                unexpectedStatus: item.meta?.unexpectedStatus == true && item.meta?.partialResponse != true
-                    && item.meta?.incompleteResponse != true && item.meta?.invalidResponse != true ? true : nil
+                unexpectedStatus: item.meta?.unexpectedStatus == true ? true : nil,
+                expectedResponse: primary?.expectedResponse, responseIssue: issue
             )
         }
     }

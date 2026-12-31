@@ -10,6 +10,7 @@ final class CheckerService: ObservableObject {
         case cliEmptyOutput
         case cliTimedOut
         case incompatibleReport
+        case verificationIncomplete
         case cliFailed(exitCode: Int, detail: String)
         case keychainReadFailed
         case keychainRestored
@@ -24,6 +25,9 @@ final class CheckerService: ObservableObject {
             case .cliTimedOut: return l10n.cliTimedOutError
             case .incompatibleReport:
                 return l10n.en ? "Unsupported or incomplete CLI report" : "CLI 报告版本不兼容或缺少必要证据"
+            case .verificationIncomplete:
+                return l10n.en ? "Client results incomplete. Check the CLI version and quota. Charges are possible. No automatic retry."
+                               : "未取得完整客户端结果，请核对 CLI 版本与额度。可能已计费，不会自动重试。"
             case .cliFailed(let exitCode, let detail): return l10n.cliFailedError(exitCode: exitCode, detail: detail)
             case .keychainReadFailed: return l10n.keychainReadFailedError
             case .keychainRestored: return l10n.keychainRestoredNotice
@@ -35,7 +39,10 @@ final class CheckerService: ObservableObject {
     }
 
     @Published var report: PurityReport?
+    // 手动配置通过 ALL_PROXY 交给 CLI。只记住已完成任务的来源，不复制代理地址或凭据。
+    private(set) var usedManualProxy = false
     @Published var isChecking = false
+    @Published private(set) var isVerifying = false
     @Published private(set) var activeError: BannerError?
     @Published var lastUpdated: Date?
     @Published var history: [HistorySnapshot] = []
@@ -140,6 +147,7 @@ final class CheckerService: ObservableObject {
     }
 
     private func invalidateActiveReport() {
+        usedManualProxy = false
         report = nil
         lastUpdated = nil
         copyResetTask?.cancel()
@@ -149,6 +157,7 @@ final class CheckerService: ObservableObject {
 
     private var copyResetTask: Task<Void, Never>?
     private var timer: Timer?
+    private var timerID = UUID()
     private let maxHistory = 1000
     private let historyRetentionDays = 30
     private var keychainLoaded = true
@@ -227,10 +236,7 @@ final class CheckerService: ObservableObject {
             return "…"
         }
         if let report, report.isV3 {
-            if report.targetServices.first?.probeScope != nil {
-                return (l10n.en ? "Net " : "网络 ") + report.probeSummary
-            }
-            return "API \(report.apiPassSummary)"
+            return l10n.connectionSummary(report)
         }
         if let report, let score = report.score {
             return "\(score)"
@@ -465,18 +471,22 @@ final class CheckerService: ObservableObject {
         return nil
     }
 
+    nonisolated static func proxyMode(for source: String) -> String {
+        let knownModes = ["env (ALL_PROXY)", "env (all_proxy)", "env (HTTPS_PROXY)",
+                          "env (https_proxy)", "env (HTTP_PROXY)", "env (http_proxy)",
+                          "direct (--direct)", "cli (--proxy)", "system (macOS)",
+                          "system (macOS PAC)", "system/TUN"]
+        if source.hasPrefix("system/TUN") { return "system/TUN" }
+        return knownModes.contains(source) ? source : "unknown"
+    }
+
     private nonisolated static func historyPath(
         _ report: PurityReport, customProxy: String
     ) -> (mode: String, identity: String) {
         guard report.isV3 else {
             return (report.proxySource, proxyIdentity(for: customProxy))
         }
-        let knownModes = ["env (ALL_PROXY)", "env (all_proxy)", "env (HTTPS_PROXY)",
-                          "env (https_proxy)", "env (HTTP_PROXY)", "env (http_proxy)",
-                          "direct (--direct)", "cli (--proxy)", "system (macOS)",
-                          "system (macOS PAC)", "system/TUN"]
-        let mode = report.proxySource.hasPrefix("system/TUN") ? "system/TUN"
-            : (knownModes.contains(report.proxySource) ? report.proxySource : "unknown")
+        let mode = proxyMode(for: report.proxySource)
         let proxy = customProxy.isEmpty && (mode.hasPrefix("env (") || mode == "system (macOS)")
             ? report.proxyUsed : customProxy
         if mode == "unknown" || ((mode.hasPrefix("env (") || mode == "cli (--proxy)" || mode == "system (macOS)")
@@ -504,7 +514,7 @@ final class CheckerService: ObservableObject {
                     && $0.proxyAccountDigest == accountDigest
                     && !$0.ipv4.isEmpty
             }
-            .prefix(5)
+            .prefix(HistoryStatistics.recentRunLimit)
         guard recent.count >= 2 else { return nil }
         let uniqueIPs = Set(recent.map(\.ipv4))
         let uniqueASNs = Set(recent.map(\.asn).filter { !$0.isEmpty })
@@ -526,11 +536,14 @@ final class CheckerService: ObservableObject {
     func rescheduleTimer() {
         timer?.invalidate()
         timer = nil
+        let id = UUID()
+        timerID = id
         let interval = refreshIntervalSeconds
         guard interval > 0 else { return }
         timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(interval), repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.runCheck()
+                guard let self, self.timerID == id, !self.isChecking else { return }
+                await self.runCheck()
             }
         }
     }
@@ -539,6 +552,7 @@ final class CheckerService: ObservableObject {
         let proxy: String
         let repoPath: String
         let credentials: StoredCredentials
+        var verification = VerificationPlan()
     }
 
     private var configuration: CheckConfiguration {
@@ -566,20 +580,53 @@ final class CheckerService: ObservableObject {
         await runChecks(using: performCheck, persist: Self.saveHistory)
     }
 
+    var canStartVerification: Bool { report?.isV3 == true && !isChecking && pendingCheck == nil }
+
+    /// Reserve the slot synchronously, before closing the confirmation page.
+    func startVerification(_ selected: Set<VerificationClient>) -> Bool {
+        guard !selected.isEmpty, canStartVerification else { return false }
+        isChecking = true
+        isVerifying = true
+        Task {
+            await performBatch(verifying: selected, using: performCheck, persist: Self.saveHistory)
+            rescheduleTimer()
+        }
+        return true
+    }
+
     func runChecks(
+        verifying selected: Set<VerificationClient> = [],
         using operation: (CheckConfiguration) async throws -> PurityReport,
         persist: ([HistorySnapshot]) -> Void
     ) async {
-        guard !isChecking else { return }
+        guard !isChecking, selected.isEmpty || pendingCheck == nil else { return }
         isChecking = true
-        defer { isChecking = false }
+        await performBatch(verifying: selected, using: operation, persist: persist)
+    }
+
+    private func performBatch(
+        verifying selected: Set<VerificationClient>,
+        using operation: (CheckConfiguration) async throws -> PurityReport,
+        persist: ([HistorySnapshot]) -> Void
+    ) async {
+        defer {
+            isVerifying = false
+            isChecking = false
+        }
+        var once = VerificationPlan(selected)
         repeat {
-            let input = pendingCheck ?? configuration
+            var input = pendingCheck ?? configuration
+            input.verification = once
+            isVerifying = !once.clients.isEmpty
+            // Consume before suspension, including for failures and settings changes mid-run.
+            once = VerificationPlan()
             pendingCheck = nil
             activeError = nil
             do {
                 let merged = try await operation(input)
                 guard pendingCheck == nil else { continue }
+                guard input.verification.accepts(merged) else { throw CLIExecutionError.incompatibleReport }
+                usedManualProxy = !input.proxy.isEmpty && merged.proxySource == "env (ALL_PROXY)"
                 self.report = merged
                 self.lastUpdated = Date()
                 // 一次检测只在补测及重算完成后入库一次。V3 无出口时仍需留下端点失败。
@@ -602,6 +649,15 @@ final class CheckerService: ObservableObject {
                         addressVerified: merged.supportsEgressHistory ? egress?.meta?.ipTrusted == true : nil,
                         locationVerified: merged.isV3 ? egress?.status == "pass" : nil
                     )
+                    if merged.isV3 {
+                        var observed: [String: Int] = [:]
+                        for check in merged.primaryChecks where l10n.validReputation(check) {
+                            guard let id = check.checkId, let time = check.meta?.observedAt,
+                                  time > 0, time <= Int(now.timeIntervalSince1970) else { continue }
+                            observed[id] = time
+                        }
+                        if !observed.isEmpty { snap.reputationObservedAt = observed }
+                    }
                     if snap.addressVerified == true, egress?.reasonCode == "GEO_DISAGREEMENT" {
                         var codes: [String] = []
                         for source in egress?.meta?.ipSources ?? [] where source.ipv4 == merged.ipv4 {
@@ -634,6 +690,10 @@ final class CheckerService: ObservableObject {
             } catch {
                 guard pendingCheck == nil else { continue }
                 invalidateActiveReport()
+                if isVerifying {
+                    activeError = .verificationIncomplete
+                    continue
+                }
                 switch error {
                 case let cliError as CLIExecutionError: activeError = cliError.bannerError
                 case ProcessRunnerError.timedOut: activeError = .cliTimedOut
@@ -667,7 +727,8 @@ final class CheckerService: ObservableObject {
                 abuseIPDBKey: abuseKey,
                 scamalyticsURL: scamURL,
                 scamalyticsKey: scamKey,
-                ipqsKey: iqKey
+                ipqsKey: iqKey,
+                verification: input.verification
             )
         }.value
 
@@ -691,7 +752,8 @@ final class CheckerService: ObservableObject {
             let safariPathComparable = Self.isSafariPathComparable(
                 report: decoded, customProxy: proxy, env: env, systemBypass: sysBypass
             )
-            let withSafari = Self.insertingClaudeProbe(claudeResult, into: decoded, comparable: safariPathComparable)
+            let withSafari = Self.insertingClaudeProbe(claudeResult, into: decoded, comparable: safariPathComparable,
+                                                       manualProxy: !proxy.isEmpty)
             if safariPathComparable {
                 do {
                     let encoded = try JSONEncoder().encode(withSafari)
@@ -701,7 +763,8 @@ final class CheckerService: ObservableObject {
                     merged = try Self.decodeReport(recomputedData, recomputing: withSafari)
                 } catch {
                     NSLog("IPPurityBar using local Safari fallback")
-                    merged = Self.applyingClaudeProbe(claudeResult, to: decoded, l10n: l10n)
+                    merged = decoded.isV3 ? Self.applyingV3SafariFallback(withSafari, l10n: l10n)
+                        : Self.applyingClaudeProbe(claudeResult, to: decoded, l10n: l10n)
                 }
             } else {
                 // 路径不可比：保留双证据，不参与评分
@@ -775,7 +838,8 @@ final class CheckerService: ObservableObject {
     }
 
     /// 构造带 claude_web_safari 补充证据的报告，交由 Python --recompute 统一评分与裁决
-    static func insertingClaudeProbe(_ probe: ClaudeWebProbeResult, into report: PurityReport, comparable: Bool = true) -> PurityReport {
+    static func insertingClaudeProbe(_ probe: ClaudeWebProbeResult, into report: PurityReport,
+                                     comparable: Bool = true, manualProxy: Bool = false) -> PurityReport {
         var newChecks = report.checks
         let safariIsChallenge = probe.reasonCode == "WEB_CHALLENGE" || (probe.status == "warn" && probe.summary.contains("人机验证"))
         let resolvedReason: String? = !probe.reasonCode.isEmpty
@@ -786,7 +850,9 @@ final class CheckerService: ObservableObject {
             httpStatus: probe.httpStatus,
             regionDenied: probe.safariState == "region_denied" && resolvedReason == "WEB_ACCESS_DENIED" ? true : nil,
             unexpectedStatus: probe.safariState == "unexpected_status" && resolvedReason == "PROBE_ERROR" ? true : nil,
-            safariState: probe.safariState
+            safariState: probe.safariState,
+            probeRoute: probe.status != "skip" && report.checks.contains(where: { $0.meta?.probeRoute != nil })
+                ? (manualProxy ? "webkit_custom" : "webkit_system") : nil
         )
         let safariCheck = CheckItem(
             checkId: "claude_web_safari",
@@ -1031,7 +1097,7 @@ final class CheckerService: ObservableObject {
         )
     }
 
-    private nonisolated static func recomputeViaCLI(inputData: Data, repoPath: String) throws -> Data {
+    nonisolated static func recomputeViaCLI(inputData: Data, repoPath: String) throws -> Data {
         let fm = FileManager.default
         let process = Process()
         var env = ProcessInfo.processInfo.environment
@@ -1085,13 +1151,14 @@ final class CheckerService: ObservableObject {
         }
     }
 
-    private nonisolated static func executeCLI(
+    nonisolated static func executeCLI(
         repoPath: String,
         proxy: String,
         abuseIPDBKey: String,
         scamalyticsURL: String,
         scamalyticsKey: String,
-        ipqsKey: String
+        ipqsKey: String,
+        verification: VerificationPlan
     ) throws -> Data {
         let fm = FileManager.default
         let process = Process()
@@ -1153,10 +1220,8 @@ final class CheckerService: ObservableObject {
         }
 
         process.environment = env
-        process.arguments = args
-
-        // IPv4 最多四次串行回退，随后并发查询风险库，另留子进程启动与清理时间。
-        let (outData, errData) = try ProcessRunner.run(process, timeout: 60)
+        process.arguments = args + verification.arguments
+        let (outData, errData) = try ProcessRunner.run(process, timeout: verification.timeout)
 
         // 退出码 0 (PASS/WARN)、2 (FAIL) 和 3 (UNKNOWN) 都会输出合法 JSON
         if process.terminationStatus == 0 || process.terminationStatus == 2 || process.terminationStatus == 3 {

@@ -7,9 +7,9 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from .guidance import WEB_ENTRY_NAMES, web_challenge_advice
-from .history import MIN_SAMPLES
+from .history import MIN_SAMPLES, RECENT_DAYS
 from .models import (
-    ALL_SERVICE_ENDPOINT_IDS, GATEWAY_IDS, REPUTATION_CHECK_IDS, SERVICE_ENDPOINTS_MAP,
+    ALL_SERVICE_ENDPOINT_IDS, GATEWAY_IDS, REPUTATION_CHECK_IDS, SERVICE_ENDPOINTS_MAP, TARGET_PRIMARY_API_IDS,
     CheckResult, ReadinessReport, ServiceReadiness, is_scorable_check,
     service_auxiliary_endpoints,
 )
@@ -19,6 +19,11 @@ from .system_proxy import SYSTEM_MACOS_PAC_SOURCE, SYSTEM_MACOS_SOURCE
 _PROXY_SOURCE_LABELS = {
     SYSTEM_MACOS_SOURCE: "macOS 系统代理",
     SYSTEM_MACOS_PAC_SOURCE: "macOS PAC 自动代理（CLI 无法解析，走默认网络）",
+}
+_ROUTES = {
+    "system_proxy": "系统代理", "system_bypass": "绕过系统代理", "configured_proxy": "指定代理",
+    "no_proxy": "NO_PROXY 可能绕过", "direct": "未使用显式代理", "default": "默认网络 / TUN 未确认",
+    "pac_skipped": "PAC 未执行", "webkit_system": "WebKit 系统设置", "webkit_custom": "WebKit 指定代理",
 }
 
 
@@ -61,7 +66,10 @@ def _endpoint(label: str, check: Optional[CheckResult], *, compact: bool = False
         return f"{label} 未验证"
     reason, meta = check.effective_reason_code, check.meta or {}
     state = _REASON.get(reason, _STATUS[check.status])
-    if meta.get("region_denied"):
+    if meta.get("response_issue"):
+        detail = "最终来源不符" if meta["response_issue"] == "origin" else "返回网页或非预期内容"
+        state = f"响应异常，{detail}，待确认"
+    elif meta.get("region_denied"):
         state = "明确拒绝该地区"
     elif meta.get("unexpected_status"):
         state = "非预期响应"
@@ -78,6 +86,11 @@ def _endpoint(label: str, check: Optional[CheckResult], *, compact: bool = False
         parts.append(f"{check.latency_ms}ms")
     if not compact and reason == "WEB_CHALLENGE" and check.client_mode:
         parts.append(check.client_mode)
+    route = meta.get("probe_route")
+    if route in _ROUTES and (not compact or route in ("system_bypass", "no_proxy")):
+        parts.append(_ROUTES[route])
+    if meta.get("proxy_connection_failed"):
+        parts.append("代理端口连接失败")
     if not compact and isinstance(meta.get("error"), str) and meta["error"]:
         # 服务错误可能带完整请求地址或凭据，仅展示已分类的原因和 curl 错误码。
         if reason in _REASON:
@@ -123,14 +136,18 @@ def _speed_summary(selected: List[ServiceReadiness]) -> str:
         (low, best), (high, worst) = values[0], values[-1]
         duration = f"{low}ms" if low == high else f"{low}–{high}ms"
         tiers = "至".join(dict.fromkeys((_TIER[best], _TIER[worst])))
-        scope = "" if len(values) == len(selected) else f"（{len(values)}/{len(selected)}）"
-        return f"{duration} {tiers}{scope}"
+        if len(values) < len(selected):
+            return f"{duration}（{len(values)}/{len(selected)}）"
+        return f"{duration} {tiers}"
 
     parts = []
     for metric, name in (("ttfb", "首字节"), ("total", "总耗时")):
-        speeds = [s.speed for s in selected if s.speed.metric == metric]
+        measured = [s for s in selected if s.speed.metric == metric and s.speed.cold_ms is not None]
+        speeds = [s.speed for s in measured]
         if not speeds:
             continue
+        if len(measured) < len(selected):
+            name += " · 仅 " + measured[0].title if len(measured) == 1 else " · 部分有效"
         cold = span([(s.cold_ms, s.cold_tier) for s in speeds])
         warm = span([(s.warm_ms, s.warm_tier) for s in speeds])
         parts.append(f"{name}  冷连 {cold} · 热连 {warm}")
@@ -205,6 +222,13 @@ def _history_lines(stats: dict, *, verbose: bool) -> List[str]:
     lines.append(f"首次请求  {responses}/{attempts} 次收到响应" if attempts else "首次请求  暂无可比样本")
     if verbose:
         lines.append(f"同配置观测范围  {date('path_first')} 至 {date('last')} UTC · 各项满 {MIN_SAMPLES} 个样本显示百分比或 P95")
+        providers = {"abuseipdb": "AbuseIPDB", "scamalytics": "Scamalytics", "ipqs": "IPQS"}
+        counts = stats.get("reputation_counts", {})
+        facts = [f"{label} {counts[k]}" for k, label in providers.items() if counts.get(k)]
+        if stats.get("runs_without_reputation_time"):
+            facts.append(f"{stats['runs_without_reputation_time']} 次检测缺少来源时间")
+        if facts:
+            lines.append("信誉观测去重后  " + " · ".join(facts))
     for row in rows:
         notes = []
         if verbose or row["connection_failures"]:
@@ -226,8 +250,49 @@ def _history_lines(stats: dict, *, verbose: bool) -> List[str]:
         for metric, values in row["timings"].items():
             unit = "首字节" if metric == "ttfb" else "总耗时"
             lines.append(f"  {unit}  冷连 {distribution(values['cold'])}  |  热连 {distribution(values['warm'])}")
+    if verbose:
+        lines.extend(_recent_service_lines(rows))
     hint = "" if verbose else " · 加 --verbose 查看诊断、端点明细和补检链接"
     lines.append("探测质询率不能推断账号验证频率" + hint)
+    return lines
+
+
+def _recent_service_lines(rows: List[dict]) -> List[str]:
+    lines = []
+    for row in rows:
+        recent, previous = row.get("recent", {}), row.get("previous", {})
+        if row["endpoint"] not in TARGET_PRIMARY_API_IDS or not recent.get("attempts"):
+            continue
+        total = recent["expected_observations"]
+        expected = recent["expected_responses"]
+        label = f"预期响应 {expected}/{total}" if total else "预期响应未记录"
+        if total < recent["attempts"]:
+            label += f" · 旧样本缺少标记 {recent['attempts'] - total} 次"
+        if total >= MIN_SAMPLES:
+            rate = 100 * expected / total
+            label += f" ({rate:g}%)"
+            if previous.get("expected_observations", 0) >= MIN_SAMPLES:
+                baseline = 100 * previous["expected_responses"] / previous["expected_observations"]
+                label += f" · 较前期 {rate - baseline:+g} 个百分点"
+        lines.append(f"{_ENDPOINT_NAMES[row['endpoint']]} ({row['client']})  {label}")
+        for metric, values in recent["timings"].items():
+            unit = "首字节" if metric == "ttfb" else "总耗时"
+            for key, phase in (("cold", "冷连"), ("warm", "热连")):
+                dist = values[key]
+                if not dist["n"]:
+                    continue
+                text = f"  {unit} {phase}  P50 {dist['median']:g}ms"
+                if dist["p95"] is not None:
+                    text += f" · P95 {dist['p95']}ms"
+                text += f" (n={dist['n']})"
+                old = previous.get("timings", {}).get(metric, {}).get(key, {})
+                if dist["p95"] is not None and old.get("p95") is not None:
+                    text += (f" · 较前期 P50 {dist['median'] - old['median']:+g}ms"
+                             f" · P95 {dist['p95'] - old['p95']:+g}ms")
+                lines.append(text)
+    if lines:
+        lines.insert(0, f"近 {RECENT_DAYS} 天各主探测最近 {MIN_SAMPLES} 次与此前 {MIN_SAMPLES} 次对比"
+                     " · 两期各满 20 个有效样本显示变化 · 网关响应不代表模型可用")
     return lines
 
 
@@ -260,14 +325,17 @@ def _usage_lines(report: ReadinessReport) -> List[str]:
         "cold_slow": f"主探测网络正常，{agent} 首次连接偏慢",
         "responded": "主探测网络正常",
     }[report.usage["agent"].code]
+    challenge = web_challenge_advice(report)
     web_text = {
         "blocked": f"{browser} 受阻或连接失败，请用日常浏览器复核",
-        "challenge": web_challenge_advice(report),
+        "challenge": challenge,
         "unexpected": f"{browser} 响应异常，请复核",
         "unverified": f"{browser} 未确认，请用日常浏览器复核",
         "slow": f"{browser} 响应偏慢",
         "responded": "网页入口返回预期响应，未测浏览器登录",
     }[report.usage["browser"].code]
+    if challenge and report.usage["browser"].code != "challenge":
+        web_text = challenge if report.usage["browser"].code == "responded" else web_text + " · " + challenge
     account_text = {
         "restricted": f"{account} 有地区限制，请先核实服务资格",
         "high": "信誉库有高风险记录，建议暂停使用该出口并核实",
@@ -410,6 +478,13 @@ def format_readiness(report: ReadinessReport, use_color: bool, *, verbose: bool 
         location = " / ".join(selected[0].region_policy.candidates) + "（定位分歧）"
     provider = " ".join(filter(None, (report.asn, report.isp or report.org)))
     identity = "  |  ".join(filter(None, (report.ipv4 or "未知", location, provider, report.timezone)))
+    lookup = by_id.get("egress_ip")
+    sources = (lookup.meta or {}).get("ip_sources", []) if is_scorable_check(lookup) else []
+    bypass = {s.get("probe_route") for s in sources}
+    if "system_bypass" in bypass:
+        identity += "  |  IP 查询绕过系统代理，服务出口待核"
+    elif "no_proxy" in bypass:
+        identity += "  |  IP 查询可能因 NO_PROXY 绕过代理，服务出口待核"
     lines = [
         style(f"=== IP 纯净度与 AI 服务体检 (v{report.scoring_version}) ===", "1;36"),
         f"当前出口  {identity}",
@@ -423,7 +498,7 @@ def format_readiness(report: ReadinessReport, use_color: bool, *, verbose: bool 
         "",
         *_usage_lines(report),
         "",
-        style("各服务探测") + ("  网页与账号入口仅记录 HTTP 请求，未测登录耗时" if verbose else
+        style("各服务探测") + ("  网页与账号入口仅记录 HTTP 请求，未测登录耗时。路径为探测配置，服务实际出口未确认" if verbose else
                               "  冷连和热连优先显示主探测首字节耗时，未测模型生成速度或登录耗时"),
     ]
     visited = set()
@@ -512,6 +587,10 @@ def format_readiness(report: ReadinessReport, use_color: bool, *, verbose: bool 
             observed = datetime.fromtimestamp(meta["observed_at"], timezone.utc)
             cached = f" · 缓存 {observed:%Y-%m-%d %H:%M} UTC"
         lines.append(f"{badge(check.status)} {check.name}  {check.summary}{cached}")
+        if check.id == "egress_ip":
+            for source in sources:
+                if source.get("probe_route") in _ROUTES:
+                    lines.append(f"       {source['source']} · {_ROUTES[source['probe_route']]}")
         if check.details and check.status != "pass":
             lines.append(f"       {check.details}")
 

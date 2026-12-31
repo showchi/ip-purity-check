@@ -28,7 +28,7 @@ extension L10n {
             guard item.hasEndpointEvidence, item.reasonCode == "WEB_CHALLENGE",
                   let id = item.checkId, let title = webEntry(id) else { continue }
             let mode = item.clientMode ?? ""
-            let count = history?.rows.first { $0.endpoint == id && $0.client == mode }?.challengeStreak ?? 0
+            let count = history?.challengeStreak(for: item) ?? 0
             if count > 1 {
                 observations.append(en ? "\(title) (\(mode)) challenged \(count) times in a row"
                                        : "\(title) 连续 \(count) 次 \(mode) 探测触发质询")
@@ -60,7 +60,14 @@ extension L10n {
         case ("agent", "blocked"): return en ? "\(names) primary probe blocked or failed" : "\(names) 主探测受阻或连接失败"
         case ("agent", "unverified"): return en ? "Check \(names) connectivity and proxy" : "\(names) 主探测未确认，请核对网络和代理"
         case ("agent", "unexpected"): return en ? "Unexpected \(names) response" : "\(names) 主探测响应异常"
-        case ("agent", "client"): return en ? "Check \(names) client sign-in and settings" : "\(names) 客户端实测未通过，请核对登录和配置"
+        case ("agent", "client"):
+            let allMissing = !advice.targets.isEmpty
+                && advice.targets.allSatisfy { report.clientChecks?[$0]?.status == "missing" }
+            if allMissing {
+                return en ? "\(names) client not found; check install and PATH"
+                          : "未找到 \(names) 客户端，请核对安装位置和 PATH"
+            }
+            return en ? "Check \(names) client sign-in and settings" : "\(names) 客户端实测未通过，请核对登录和配置"
         case ("agent", "second"): return en ? "Retest \(names) connection reuse" : "\(names) 第二次请求异常，请复测连接复用"
         case ("agent", "daily"): return en ? "Check Antigravity Daily" : "Antigravity Daily 需复核"
         case ("agent", "gateway_only"): return en ? "\(names) gateway only. Check a real request." : "\(names) 仅确认网关响应，需另测实际调用"
@@ -85,12 +92,12 @@ extension L10n {
         }
     }
 
-    private func validReputation(_ item: CheckItem) -> Bool {
+    func validReputation(_ item: CheckItem) -> Bool {
         item.layer == "reputation" && ["abuseipdb", "scamalytics", "ipqs"].contains(item.checkId ?? "")
             && ["pass", "warn", "fail"].contains(item.status) && item.reasonCode != "DATA_QUALITY"
     }
 
-    func riskFacts(_ report: PurityReport) -> String {
+    func riskFacts(_ report: PurityReport, concise: Bool = false) -> String {
         report.primaryChecks.compactMap { item -> String? in
             if item.layer == "reputation", item.checkId == "ipqs", item.reasonCode == "DATA_QUALITY",
                item.meta?.apiMessage == "Insufficient credits" {
@@ -100,6 +107,9 @@ extension L10n {
             switch item.checkId {
             case "abuseipdb":
                 guard let reports = meta.reports else { return nil }
+                if concise {
+                    return en ? "\(reports) \(reports == 1 ? "report" : "reports") in 90 days" : "近 90 天举报 \(reports) 次"
+                }
                 var fact = en ? "AbuseIPDB \(reports) \(reports == 1 ? "report" : "reports") in 90 days"
                               : "AbuseIPDB 近 90 天举报 \(reports) 次"
                 if let score = meta.score, score >= 15 {
@@ -108,6 +118,7 @@ extension L10n {
                 return fact
             case "scamalytics":
                 guard let score = meta.score else { return nil }
+                if concise { return en ? "Scamalytics \(score)/100" : "Scamalytics 欺诈分 \(score)/100" }
                 var fact = "Scamalytics \(score)/100"
                 if let risk = meta.risk, ["medium", "high", "very high", "very_high"].contains(risk) {
                     fact += en ? " (\(risk))" : "（\(risk)）"
@@ -115,6 +126,7 @@ extension L10n {
                 return fact
             case "ipqs":
                 guard let score = meta.score else { return nil }
+                if concise { return "IPQS \(score)/100" }
                 var fact = "IPQS \(score)/100"
                 if let flags = meta.flags, !flags.isEmpty {
                     let joined = flags.joined(separator: ", ")
@@ -128,43 +140,15 @@ extension L10n {
 
     func commonPolicy(_ report: PurityReport) -> String? {
         let targets = report.targetServices
-        guard report.usage != nil, targets.count > 1, let policy = targets.first?.regionPolicy,
+        guard report.usage != nil, let policy = targets.first?.regionPolicy,
               let regions = policy.candidates, !regions.isEmpty, targets.allSatisfy({
                   $0.regionPolicy?.status == "supported" && $0.regionPolicy?.candidates == regions
               }) else { return nil }
         let scope = regions.joined(separator: " / ")
-        let label = regions.count > 1 ? (en ? "All candidates listed" : "候选地区均在列") : (en ? "Region listed" : "地区在列")
-        return "\(scope) · \(label)"
-    }
-
-    func timingSummary(_ report: PurityReport) -> String {
-        let targets = report.targetServices
-        let speeds = targets.compactMap(\.speed)
-        func span(_ samples: [(Int?, String?)]) -> String {
-            let values = samples.compactMap { ms, tier in ms.map { ($0, tier) } }.sorted { $0.0 < $1.0 }
-            guard let (low, first) = values.first, let (high, last) = values.last else {
-                return en ? "unverified" : "未验证"
-            }
-            var label = low == high ? "\(low)ms" : "\(low)–\(high)ms"
-            if let best = first.flatMap(SpeedTier.init), let worst = last.flatMap(SpeedTier.init) {
-                label += " " + speedTierLabel(best)
-                if best != worst { label += (en ? " to " : "至") + speedTierLabel(worst) }
-            }
-            if values.count < targets.count {
-                let count = "\(values.count)/\(targets.count)"
-                label += en ? " (\(count))" : "（\(count)）"
-            }
-            return label
+        if regions.count > 1 {
+            return en ? "Policy · \(scope) candidates listed" : "支持名单 · \(scope) 候选地区均在列"
         }
-        let rows = ["ttfb", "total"].compactMap { metric -> String? in
-            let group = speeds.filter { $0.metric == metric && $0.coldMs != nil }
-            guard !group.isEmpty else { return nil }
-            let unit = metric == "ttfb" ? "TTFB" : (en ? "Total" : "总耗时")
-            let cold = span(group.map { ($0.coldMs, $0.coldTier) })
-            let warm = span(group.map { ($0.warmMs, $0.warmTier) })
-            return en ? "\(unit)  Cold \(cold) · Warm \(warm)" : "\(unit)  冷连 \(cold) · 热连 \(warm)"
-        }
-        return rows.isEmpty ? (en ? "No valid timing" : "暂无有效计时") : rows.joined(separator: "\n")
+        return en ? "Policy · \(scope) listed" : "支持名单 · \(scope) 在列"
     }
 
     func riskObservation(_ risk: IPRisk) -> String {
@@ -248,6 +232,16 @@ extension L10n {
         }
     }
 
+    func clientResult(_ result: ClientCheck) -> String {
+        if result.status == "missing" {
+            return en ? "Client not found · Check install location and PATH"
+                      : "未找到客户端 · 请核对安装位置和 PATH"
+        }
+        let label = clientCheckLabel(result.status)
+        if result.status == "unavailable" { return label }
+        return label + (en ? " · \(result.elapsedMs)ms incl. startup" : " · \(result.elapsedMs)ms（含启动）")
+    }
+
     func clientScope(_ report: PurityReport) -> String {
         let results = report.targetServices.compactMap { report.clientChecks?[$0.id] }
         guard !results.isEmpty else { return probeScope }
@@ -264,6 +258,50 @@ extension L10n {
         case "FAIL": return en ? "API failed" : "核心 API 未通过"
         default: return en ? "Inconclusive" : "证据不足"
         }
+    }
+
+    struct HeaderWarningPresentation: Equatable {
+        let short: String
+        let detail: String
+    }
+
+    /// 按风险与可操作性优先级提炼「需留意」原因，避免顶部状态缺少具体指向。
+    func headerWarningSummary(_ report: PurityReport) -> HeaderWarningPresentation? {
+        guard report.verdict == "WARN" else { return nil }
+        let codes = Set(report.reasonCodes ?? [])
+        var items: [String] = []
+        func add(_ condition: Bool, _ zhText: String, _ enText: String) {
+            guard condition else { return }
+            let text = en ? enText : zhText
+            if !items.contains(text) { items.append(text) }
+        }
+        add(codes.contains("REGION_UNSUPPORTED"), "地区受限", "Region unlisted")
+        add(codes.contains("IP_SOURCE_MISMATCH") || codes.contains("IPV6_COUNTRY_MISMATCH"), "出口不一致", "Egress mismatch")
+        add(codes.contains("PROXY_ROUTE_EXCEPTION"), "代理分流待核", "Proxy bypass")
+        add(codes.contains("PROXY_AUTH_REQUIRED"), "代理需认证", "Proxy auth")
+        add(codes.contains("WEB_ACCESS_DENIED") || codes.contains("API_ACCESS_DENIED"), "入口受阻", "Entry blocked")
+        add(!codes.isDisjoint(with: CheckLocalization.transportFailCodes), "入口连接失败", "Entry network error")
+        add(codes.contains("WEB_CHALLENGE") || codes.contains("API_CHALLENGE"), "触发质询", "Challenged")
+        add(codes.contains("SERVICE_RATE_LIMITED") || codes.contains("SERVICE_UNAVAILABLE"), "服务异常", "Service error")
+        add(codes.contains("CLIENT_CHECK_UNVERIFIED"), "客户端未通过", "Client failed")
+        add(codes.contains("WARM_PROBE_FAILED"), "复用异常", "Reuse failed")
+        add(codes.contains("PROBE_ERROR"), "响应异常", "Probe issue")
+        add(codes.contains("SHARED_CONNECTION") || report.risk?.sharing == "likely_shared", "可能共享", "Possibly shared")
+        add(report.risk?.level == "elevated", "IP 轻度风险", "Elevated IP risk")
+        add(codes.contains("GEO_DISAGREEMENT"), "定位分歧", "Geo mismatch")
+        add(codes.contains("REGION_UNKNOWN") && !codes.contains("PROXY_ROUTE_EXCEPTION"), "地区待核", "Region unverified")
+        add(codes.contains("SLOW_RESPONSE"), "响应偏慢", "Slow response")
+        let partialDB = report.assessmentMode == "partial"
+            || (report.coverage.map { cov in
+                let total = report.risk?.providersTotal ?? 3
+                return cov.reputationSucceeded > 0 && cov.reputationSucceeded < total
+            } ?? false)
+        add(partialDB, "风险库不全", "Partial risk DB")
+        add(report.targetServices.contains { $0.evidenceLevel != nil && $0.evidenceLevel != "full" }, "证据不全", "Partial evidence")
+        add(codes.contains("CONTEXT_UNAVAILABLE"), "Spur 不可用", "Spur unavailable")
+        add(codes.contains("RECOMPUTE_UNAVAILABLE"), "本地保守合并", "Local fallback")
+        guard let first = items.first else { return nil }
+        return HeaderWarningPresentation(short: first, detail: items.joined(separator: " · "))
     }
 
     func riskLabel(_ risk: IPRisk) -> String {
@@ -337,7 +375,7 @@ extension L10n {
             let title: String
             switch item.checkId {
             case "openai_web", "claude_web": title = "Web"
-            case "claude_web_safari": title = "Safari"
+            case "claude_web_safari": title = "WebKit"
             case "google_oauth": title = service.probeScope == nil ? "OAuth" : (en ? "Google entry" : "Google 账号入口")
             case "antigravity_daily": title = "Daily"
             default: return nil
@@ -351,7 +389,8 @@ extension L10n {
         return parts.joined(separator: " · ")
     }
 
-    private func channelLabel(_ scope: String, status: String?, item: CheckItem?) -> String {
+    func channelLabel(_ scope: String, status: String?, item: CheckItem?) -> String {
+        if let issue = responseIssue(item) { return "\(scope) \(issue)" }
         let gateway = ["google_gemini_api", "antigravity_api", "antigravity_daily"].contains(item?.checkId ?? "")
         if status == "warn", item?.reasonCode == "SLOW_RESPONSE" {
             let duration = item?.latencyMs.map { en ? " (\($0)ms)" : "（\($0)ms）" } ?? ""
@@ -409,7 +448,7 @@ extension L10n {
         }
         let coldLabel = (en ? "Cold \(cold)ms" : "冷 \(cold)ms") + tier(speed.coldTier)
         let warmLabel: String
-        if let warm = speed.warmMs {
+        if let warm = speed.reusedMs {
             warmLabel = (en ? "Warm \(warm)ms" : "热 \(warm)ms") + tier(speed.warmTier)
         } else if speed.reasonCodes.contains("WARM_PROBE_FAILED") {
             warmLabel = en ? "Warm probe failed" : "热连失败"
@@ -444,8 +483,8 @@ extension L10n {
         let reasons = Set(report.reasonCodes ?? [])
         var notes: [String] = []
         if reasons.contains("RECOMPUTE_UNAVAILABLE") {
-            notes.append(en ? "Recalculation failed. Safari observations were merged locally."
-                            : "重算失败，已在本地合并 Safari 探测结果。")
+            notes.append(en ? "Recalculation failed. WebKit observations were merged locally."
+                            : "重算失败，已在本地合并 WebKit 探测结果。")
         }
         let restricted = report.targetServices.filter { $0.regionPolicy?.status == "unsupported" }.map(\.title)
         if !restricted.isEmpty {
@@ -466,7 +505,13 @@ extension L10n {
             notes.append(en ? "Check local client version, sign-in, quota and proxy settings. Client failures cannot be attributed to the IP alone."
                             : "请检查本机客户端版本、登录、额度及实际代理配置。客户端实测失败无法单独归因于 IP。")
         }
-        if reasons.contains("WEB_CHALLENGE") {
+        let webChallenges = report.primaryChecks.filter { $0.hasEndpointEvidence && $0.reasonCode == "WEB_CHALLENGE" }
+        if webChallenges.contains(where: { $0.clientMode == "webkit" }) {
+            let sites = channelNotices(report, history: history).filter { $0.kind == .challenge }.map(\.text)
+            let hint = en ? "WebKit uses a temporary session. Check your usual browser. Probes cannot predict verification frequency."
+                          : "WebKit 使用临时会话，请用日常浏览器复核。探测无法预测账号验证频率。"
+            notes.append((sites + [hint]).joined(separator: en ? ". " : "。"))
+        } else if !webChallenges.isEmpty {
             let advice = challengeAdvice(report, history: history)
                 ?? (en ? "Check in your usual browser." : "请用日常浏览器复核")
             notes.append(advice + (en ? " Probes cannot predict account verification frequency."
@@ -484,13 +529,20 @@ extension L10n {
             notes.append(en ? "Egress observations disagree. Check IPv4, IPv6 and service routing."
                             : "出口观测不一致，请检查 IPv4、IPv6 和目标服务的实际分流。")
         }
+        if report.primaryChecks.contains(where: \.proxyFailureConfirmed) {
+            notes.append(en ? "Proxy connection failed. Check the proxy app and configured port."
+                            : "代理端口连接失败，请检查代理软件是否正在运行及端口配置。")
+        } else if reasons.contains("CONNECT_REFUSED"), !["", "none"].contains(report.proxyUsed) {
+            notes.append(en ? "The source of the refusal is unknown. Check the endpoint, proxy and bypass rules."
+                            : "拒绝连接的位置尚未确认，请检查对应端点、代理及绕过规则。")
+        }
+        if reasons.contains("PROXY_ROUTE_EXCEPTION") || report.primaryChecks.contains(where: \.mayBypassProxy) {
+            notes.append(en ? "Check whether IP lookups and service endpoints share the same route."
+                            : "IP 查询或服务探测命中代理例外，请核实二者实际出口是否相同。")
+        }
         if report.proxySource == "system (macOS)" {
-            if reasons.contains("CONNECT_REFUSED") {
-                notes.append(en ? "The macOS system proxy refused connections. Check whether your proxy app is running, or disable the system proxy and retry."
-                                : "当前经 macOS 系统代理探测但代理端口拒绝连接，请检查代理软件是否正在运行，或关闭系统代理后重试。")
-            }
-            notes.append(en ? "Probed via macOS system proxy. Without proxy env vars or TUN, some terminal CLIs may still bypass it."
-                            : "本次经 macOS 系统代理探测。终端未设置代理环境变量，若未开启 TUN，部分本机 CLI 或 SDK 可能仍走默认网络。")
+            notes.append(en ? "macOS proxy selected. Without proxy env vars or TUN, some terminal CLIs may still bypass it."
+                            : "本次选用 macOS 系统代理。终端未设置代理环境变量，若未开启 TUN，部分本机 CLI 或 SDK 可能仍走默认网络。")
         } else if report.proxySource == "system (macOS PAC)" {
             notes.append(en ? "macOS PAC auto-proxy is enabled, but CLI probes cannot execute PAC scripts and used the default route. Set a proxy URL explicitly."
                             : "检测到 macOS 已启用 PAC 自动代理，命令行探测无法执行 PAC 脚本，本次走默认网络。请显式配置代理端口。")
@@ -587,8 +639,8 @@ extension L10n {
         let isWarning: Bool
     }
 
-    /// 紧凑展示本次检测实际经过的代理路径（不含凭据），便于首屏一眼确认分流来源。
-    func proxyRoutePresentation(_ report: PurityReport) -> ProxyRoutePresentation {
+    /// 标签表示本次探测选择的配置。系统分流、例外规则和其他进程仍可使用不同路径。
+    func proxyRoutePresentation(_ report: PurityReport, manual: Bool = false) -> ProxyRoutePresentation {
         let rawTrimmed = report.proxyUsed.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeIdentity: String
         if rawTrimmed.isEmpty || rawTrimmed == "none" || rawTrimmed == "***" {
@@ -611,9 +663,9 @@ extension L10n {
 
         let endpoint = compactEndpoint(safeIdentity)
         let suffix = endpoint.isEmpty ? "" : " \(endpoint)"
-        let source = report.proxySource
-        let refused = report.reasonCodes?.contains("CONNECT_REFUSED") == true
-        let tooltip: String
+        let source = CheckerService.proxyMode(for: report.proxySource)
+        let refused = report.primaryChecks.contains(where: \.proxyFailureConfirmed)
+        var tooltip: String
         if !safeIdentity.isEmpty {
             tooltip = "\(source) · \(safeIdentity)"
         } else if !rawTrimmed.isEmpty && rawTrimmed != "none" {
@@ -622,6 +674,8 @@ extension L10n {
             tooltip = source
         }
 
+        tooltip += en ? "\nProbe configuration only. Bypass rules and app routes may differ."
+                      : "\n仅表示本次探测配置。代理例外、分流和其他应用的实际路径可能不同。"
         if source == "system (macOS)" {
             return ProxyRoutePresentation(
                 label: (en ? "macOS proxy" : "系统代理") + suffix,
@@ -643,9 +697,9 @@ extension L10n {
                 isWarning: false
             )
         }
-        if source == "cli (--proxy)" {
+        if source == "cli (--proxy)" || (manual && source == "env (ALL_PROXY)") {
             return ProxyRoutePresentation(
-                label: (en ? "Custom" : "自定义") + suffix,
+                label: (en ? "Manual proxy" : "手动代理") + suffix,
                 tooltip: tooltip,
                 isWarning: refused
             )
@@ -659,12 +713,12 @@ extension L10n {
         }
         if source.hasPrefix("system/TUN") {
             return ProxyRoutePresentation(
-                label: en ? "Default / TUN" : "默认网络",
-                tooltip: tooltip,
+                label: en ? "Default / TUN" : "默认网络 / TUN",
+                tooltip: (en ? "No explicit proxy. TUN unverified." : "未选用显式代理，未验证 TUN 是否启用。") + "\n" + tooltip,
                 isWarning: false
             )
         }
-        return ProxyRoutePresentation(label: source, tooltip: tooltip, isWarning: refused)
+        return ProxyRoutePresentation(label: en ? "Unknown route" : "路径未知", tooltip: tooltip, isWarning: true)
     }
 
     struct EgressHintPresentation: Equatable {
@@ -677,6 +731,9 @@ extension L10n {
         let reasons = Set(report.reasonCodes ?? [])
         let egress = report.primaryChecks.first { $0.checkId == "egress_ip" && $0.layer == "egress" }
         let state = egress?.meta?.egressState ?? ""
+        let exceptions = (egress?.meta?.ipSources ?? []).filter {
+            $0.probeRoute == "system_bypass" || $0.probeRoute == "no_proxy"
+        }
 
         if reasons.contains("IP_SOURCE_MISMATCH") || state == "address_conflict" || state == "conflict" {
             return EgressHintPresentation(
@@ -684,6 +741,15 @@ extension L10n {
                 tooltip: en ? "IP lookup sources returned conflicting IPv4 addresses. Check split routing."
                             : "多个 IP 查询源返回了不同的 IPv4 地址，请检查分流设置。"
             )
+        }
+        if !exceptions.isEmpty {
+            let names = exceptions.map(\.source).joined(separator: ", ")
+            let bypass = exceptions.contains { $0.probeRoute == "system_bypass" }
+            let label = bypass ? (en ? "IP lookup bypassed the system proxy" : "IP 查询绕过系统代理")
+                               : (en ? "IP lookup may bypass the proxy" : "IP 查询可能因 NO_PROXY 绕过代理")
+            return .init(label: label + (en ? " · Verify service egress" : " · 服务出口待核"),
+                         tooltip: names + (en ? " · This region may not apply to service requests."
+                                              : " · 查询到的地区可能不适用于服务请求。"))
         }
         if reasons.contains("GEO_DISAGREEMENT") || state == "geo_disagreement" {
             return EgressHintPresentation(
@@ -748,183 +814,12 @@ extension L10n {
         return nil
     }
 
-    struct CompactRiskPresentation: Equatable {
-        let badge: String
-        let summary: String
-        let detail: String
-        let coverageShort: String
-        let tooltip: String
-    }
-
-    /// 紧凑风险卡片：把触发原因与风险库结论串成一句话，去掉重复的「未知」噪音（完整上下文留在 tooltip）。
-    func compactRiskSummary(_ report: PurityReport) -> CompactRiskPresentation? {
-        guard let risk = report.risk, let coverage = report.coverage else { return nil }
-        let badge: String
-        switch risk.level {
-        case "low": badge = en ? "Low risk" : "低风险"
-        case "elevated": badge = en ? "Elevated" : "轻度风险"
-        case "high": badge = en ? "High risk" : "较高风险"
-        case "critical": badge = en ? "Critical" : "高风险"
-        default: badge = en ? "Unrated" : "风险未定"
-        }
-
-        let codes = Set(risk.reasonCodes)
-        var triggerParts: [String] = []
-        if codes.contains("TOR_EXIT") { triggerParts.append(en ? "Tor exit" : "Tor 出口") }
-        if codes.contains("ANONYMOUS_TUNNEL") { triggerParts.append(en ? "Anonymous tunnel" : "匿名隧道") }
-        if codes.contains("PROXY_TAGGED") { triggerParts.append(en ? "Proxy tagged" : "代理标记") }
-        if codes.contains("HOSTING_NETWORK") {
-            let dbSources = [("abuseipdb", "AbuseIPDB"), ("ipqs", "IPQS"), ("spur", "Spur")]
-                .compactMap { risk.networkTypes?[$0.0] == "datacenter" ? $0.1 : nil }
-            let suffix = dbSources.isEmpty ? "" : (en ? " (\(dbSources.joined(separator: "/")))" : "（\(dbSources.joined(separator: "/"))）")
-            triggerParts.append((en ? "Hosting" : "机房特征") + suffix)
-        }
-        if codes.contains("SHARED_CONNECTION") { triggerParts.append(en ? "Possibly shared" : "可能共享") }
-
-        let summary: String
-        switch risk.observation {
-        case "no_alert" where !triggerParts.isEmpty && risk.level == "elevated":
-            let causes = triggerParts.joined(separator: en ? ", " : "、")
-            summary = en ? "\(causes) raises risk slightly · No abuse/fraud alert"
-                         : "\(causes)导致轻度风险，举报与欺诈分无告警"
-        case "no_alert" where !triggerParts.isEmpty:
-            summary = (triggerParts + [en ? "No abuse/fraud alert" : "举报与欺诈分无告警"]).joined(separator: " · ")
-        case "no_alert":
-            summary = en ? "No risk flags found" : "已有风险库未见异常"
-        case "warning":
-            summary = (triggerParts + [en ? "Risk warning reported" : "风险库检出告警"]).joined(separator: " · ")
-        case "high":
-            summary = (triggerParts + [en ? "High-risk records found" : "风险库检出高危记录"]).joined(separator: " · ")
-        default:
-            summary = (triggerParts + [en ? "No valid risk records" : "暂无有效风险库记录"]).joined(separator: " · ")
-        }
-
-        var detailParts: [String] = []
-        let facts = riskFacts(report)
-        if !facts.isEmpty { detailParts.append(facts) }
-        if risk.sharing == "likely_shared" {
-            detailParts.append(en ? "IPQS possibly shared" : "IPQS 标记可能共享")
-        }
-        if let spur = report.spur {
-            if let count = spur.clientCount {
-                detailParts.append(en ? "Spur \(count) conns" : "Spur 观测连接 \(count)")
-            }
-            if spur.anonymousTunnel == true {
-                detailParts.append(en ? "Spur tunnel" : "Spur 匿名隧道")
-            }
-        }
-        if let score = risk.score {
-            detailParts.append(en ? "Ref \(score)/100" : "参考 \(score)/100")
-        }
-
-        let cached = report.primaryChecks.filter { validReputation($0) && $0.meta?.cached == true }.count
-        let dbCount = "\(coverage.reputationSucceeded)/\(risk.providersTotal)"
-        var coverageShort = en ? "\(dbCount) DBs" : "\(dbCount) 风险库"
-        if cached > 0 {
-            coverageShort += en ? " · cached" : " · 缓存"
-        }
-
-        let tooltipLines = [
-            riskCoverage(risk, coverage: coverage, checks: report.primaryChecks),
-            networkContext(report),
-            en ? "Verification frequency, account restrictions and model speed are unknown."
-               : "验证频率和封控风险未知，未测模型生成速度。"
-        ].filter { !$0.isEmpty }
-
-        return CompactRiskPresentation(
-            badge: badge,
-            summary: summary,
-            detail: detailParts.joined(separator: " · "),
-            coverageShort: coverageShort,
-            tooltip: tooltipLines.joined(separator: "\n")
-        )
-    }
-
-    /// 合并同一网页入口的多个探测通道（如 curl + webkit），消除重复标题且不跨客户端混淆连续质询次数。
-    func compactBrowserAdvice(_ report: PurityReport, history: HistoryStatistics? = nil) -> String? {
-        guard report.usage?["browser"]?.code == "challenge" else {
-            return usageLabel("browser", in: report, history: history)
-        }
-        struct ChannelStreak {
-            let channel: String
-            var streak: Int
-        }
-        struct EntryGroup {
-            let title: String
-            var channels: [ChannelStreak]
-        }
-        var order: [String] = []
-        var groups: [String: EntryGroup] = [:]
-        for item in report.primaryChecks {
-            guard item.hasEndpointEvidence, item.reasonCode == "WEB_CHALLENGE",
-                  let id = item.checkId, let title = webEntry(id) else { continue }
-            let rawMode = item.clientMode ?? ""
-            let displayChannel: String
-            if id == "claude_web_safari" || rawMode == "webkit" {
-                displayChannel = "Safari"
-            } else if !rawMode.isEmpty {
-                displayChannel = rawMode
-            } else {
-                displayChannel = ""
-            }
-            let streak = history?.rows.first { $0.endpoint == id && $0.client == rawMode }?.challengeStreak ?? 0
-            if var existing = groups[title] {
-                if let idx = existing.channels.firstIndex(where: { $0.channel == displayChannel }) {
-                    existing.channels[idx].streak = max(existing.channels[idx].streak, streak)
-                } else {
-                    existing.channels.append(ChannelStreak(channel: displayChannel, streak: streak))
-                }
-                groups[title] = existing
-            } else {
-                order.append(title)
-                groups[title] = EntryGroup(
-                    title: title,
-                    channels: [ChannelStreak(channel: displayChannel, streak: streak)]
-                )
-            }
-        }
-        guard !order.isEmpty else {
-            return usageLabel("browser", in: report, history: history)
-        }
-        var hasStreak = false
-        let clauses: [String] = order.compactMap { key in
-            guard let g = groups[key] else { return nil }
-            let streaks = g.channels.map(\.streak)
-            let namedChannels = g.channels.map(\.channel).filter { !$0.isEmpty }
-            if let first = streaks.first, first > 1, streaks.allSatisfy({ $0 == first }) {
-                hasStreak = true
-                let ch = namedChannels.isEmpty ? "" : (en ? " (\(namedChannels.joined(separator: " / ")))" : "（\(namedChannels.joined(separator: " / "))）")
-                return en ? "\(g.title) challenged \(first)× in a row\(ch)"
-                          : "\(g.title) 连续 \(first) 次触发质询\(ch)"
-            }
-            if streaks.contains(where: { $0 > 1 }) {
-                hasStreak = true
-                let annotated = g.channels.compactMap { entry -> String? in
-                    if entry.streak > 1 {
-                        if entry.channel.isEmpty {
-                            return en ? "\(entry.streak)× in a row" : "连续 \(entry.streak) 次"
-                        }
-                        return en ? "\(entry.channel) \(entry.streak)× in a row" : "\(entry.channel) 连续 \(entry.streak) 次"
-                    }
-                    return entry.channel.isEmpty ? nil : entry.channel
-                }
-                let detail = annotated.isEmpty ? "" : (en ? " (\(annotated.joined(separator: " / ")))" : "（\(annotated.joined(separator: " / "))）")
-                return en ? "\(g.title) challenged\(detail)" : "\(g.title) 触发质询\(detail)"
-            }
-            let ch = namedChannels.isEmpty ? "" : (en ? " (\(namedChannels.joined(separator: " / ")))" : "（\(namedChannels.joined(separator: " / "))）")
-            return en ? "\(g.title) challenged\(ch)" : "\(g.title) 触发质询\(ch)"
-        }
-        let followUp = hasStreak
-            ? (en ? "Check for repeated prompts in your usual browser." : "请优先确认日常浏览器是否也反复要求验证")
-            : (en ? "Verify in your usual browser." : "请用日常浏览器复核")
-        return (clauses + [followUp]).joined(separator: en ? ". " : "，")
-    }
-
     struct ServiceTableRowPresentation: Equatable {
         let scopeLabel: String
         let scopeTone: String // "pass" | "gateway" | "warn" | "fail" | "unknown"
         let regionNote: String?
         let regionNoteIsAlert: Bool
+        let metricNote: String?
         let newConnText: String
         let newConnTone: String // "normal" | "fast" | "warn" | "fail"
         let reusedConnText: String
@@ -934,24 +829,31 @@ extension L10n {
 
     /// 面向菜单栏 4 列对比表的精简行模型：连接范围、新建连接、复用连接一眼横向对比。
     func serviceTableRow(_ service: ServiceReport, in report: PurityReport) -> ServiceTableRowPresentation {
-        let items = report.primaryChecks.filter { CheckClassification.serviceIds(for: $0).contains(service.id) }
-        let primary = items.first(where: CheckClassification.isPrimaryAPI)
-        let extras = items.filter { !CheckClassification.isPrimaryAPI($0) }
-
+        let primary = CheckClassification.primaryAPIID(for: service.id).flatMap { id in
+            report.primaryChecks.first { $0.checkId == id }
+        }
+        let endpoint = service.gatewayOnly ? (en ? "Gateway" : "网关") : (en ? "API" : "接口")
         let primaryReason = primary?.reasonCode ?? ""
         let apiSlow = service.apiStatus == "warn" && primaryReason == "SLOW_RESPONSE"
         let scopeLabel: String
         let scopeTone: String
 
-        if service.apiStatus == "fail" {
+        if responseIssue(primary) != nil {
+            scopeLabel = en ? "Unexpected reply" : "响应异常"
+            scopeTone = "warn"
+        } else if service.apiStatus == "fail" {
             if primary?.meta?.regionDenied == true {
                 scopeLabel = en ? "Region denied" : "地区拒绝"
             } else if primaryReason == "API_CHALLENGE" {
-                scopeLabel = en ? "API challenge" : "接口质询"
+                scopeLabel = endpoint + (en ? " challenge" : "质询")
+            } else if ["CONNECT_TIMEOUT", "API_TIMEOUT"].contains(primaryReason) {
+                scopeLabel = en ? "Timed out" : "连接超时"
+            } else if primaryReason == "CONNECT_REFUSED" {
+                scopeLabel = en ? "Connection refused" : "连接被拒"
             } else if CheckLocalization.transportFailCodes.contains(primaryReason) {
                 scopeLabel = en ? "Network error" : "网络异常"
             } else {
-                scopeLabel = en ? "API blocked" : "接口受阻"
+                scopeLabel = endpoint + (en ? " blocked" : "受阻")
             }
             scopeTone = "fail"
         } else if primaryReason == "PROXY_AUTH_REQUIRED" {
@@ -962,87 +864,43 @@ extension L10n {
             scopeTone = "warn"
         } else if service.apiStatus == "warn" && !service.reached {
             if primaryReason == "SERVICE_RATE_LIMITED" {
-                scopeLabel = en ? "API rate limited" : "接口限流"
+                scopeLabel = endpoint + (en ? " rate limited" : "限流")
             } else if primaryReason == "SERVICE_UNAVAILABLE" {
-                scopeLabel = en ? "API service error" : "接口服务异常"
+                scopeLabel = endpoint + (en ? " service error" : "服务异常")
             } else if primary?.meta?.unexpectedStatus == true {
                 scopeLabel = en ? "Unexpected status" : "状态码异常"
             } else {
-                scopeLabel = en ? "API warning" : "接口异常"
+                scopeLabel = endpoint + (en ? " warning" : "异常")
             }
             scopeTone = "warn"
         } else if service.apiStatus == "unknown" || !service.reached {
             scopeLabel = en ? "Unverified" : "未确认"
             scopeTone = "unknown"
+        } else if apiSlow {
+            scopeLabel = service.gatewayOnly
+                ? (en ? "Gateway · slow" : "仅网关 · 偏慢")
+                : (en ? "API slow" : "接口可达 · 偏慢")
+            scopeTone = "warn"
         } else if service.gatewayOnly {
-            let extraFails = extras.filter { $0.status == "fail" }
-            let extraWarns = extras.filter { $0.status == "warn" }
-            if !extraFails.isEmpty {
-                let failChallenge = extraFails.contains { $0.reasonCode == "WEB_CHALLENGE" || $0.reasonCode == "API_CHALLENGE" }
-                scopeLabel = failChallenge
-                    ? (en ? "Gateway · challenge" : "仅网关 · 入口质询")
-                    : (en ? "Gateway · entry blocked" : "仅网关 · 入口受阻")
-                scopeTone = "fail"
-            } else if !extraWarns.isEmpty {
-                let nonSlowWarns = extraWarns.filter { $0.reasonCode != "SLOW_RESPONSE" }
-                if extraWarns.contains(where: { $0.reasonCode == "WEB_CHALLENGE" || $0.reasonCode == "API_CHALLENGE" }) {
-                    scopeLabel = en ? "Gateway · challenge" : "仅网关 · 入口质询"
-                } else if extraWarns.contains(where: { $0.reasonCode == "SERVICE_RATE_LIMITED" }) {
-                    scopeLabel = en ? "Gateway · rate limited" : "仅网关 · 入口限流"
-                } else if !nonSlowWarns.isEmpty {
-                    scopeLabel = en ? "Gateway · entry warn" : "仅网关 · 入口异常"
-                } else {
-                    scopeLabel = en ? "Gateway · entry slow" : "仅网关 · 入口偏慢"
-                }
-                scopeTone = "warn"
-            } else if apiSlow {
-                scopeLabel = en ? "Gateway · slow" : "仅网关 · 偏慢"
-                scopeTone = "warn"
-            } else {
-                scopeLabel = en ? "Gateway only" : "仅网关可达"
-                scopeTone = "gateway"
-            }
+            scopeLabel = en ? "Gateway only" : "仅网关可达"
+            scopeTone = "gateway"
         } else {
-            let webFails = extras.filter { $0.status == "fail" }
-            let webWarns = extras.filter { $0.status == "warn" }
-            let hasChallenge = extras.contains { $0.reasonCode == "WEB_CHALLENGE" || $0.reasonCode == "API_CHALLENGE" }
-            let webNonSlowWarns = webWarns.filter { $0.reasonCode != "SLOW_RESPONSE" }
-            let hasWebSlow = webWarns.contains { $0.reasonCode == "SLOW_RESPONSE" }
-            if !webFails.isEmpty {
-                let failChallenge = webFails.contains { $0.reasonCode == "WEB_CHALLENGE" || $0.reasonCode == "API_CHALLENGE" }
-                scopeLabel = failChallenge
-                    ? (en ? "API ok · Web challenge" : "接口可达 · 网页质询")
-                    : (en ? "API ok · Web blocked" : "接口可达 · 网页受阻")
-                scopeTone = "fail"
-            } else if hasChallenge {
-                scopeLabel = en ? "API ok · Web challenge" : "接口可达 · 网页质询"
-                scopeTone = "warn"
-            } else if !webNonSlowWarns.isEmpty {
-                let rateLimited = webNonSlowWarns.contains { $0.reasonCode == "SERVICE_RATE_LIMITED" }
-                scopeLabel = rateLimited
-                    ? (en ? "API ok · Web limited" : "接口可达 · 网页限流")
-                    : (en ? "API ok · Web warn" : "接口可达 · 网页异常")
-                scopeTone = "warn"
-            } else if apiSlow {
-                scopeLabel = en ? "API slow" : "接口可达 · 偏慢"
-                scopeTone = "warn"
-            } else if hasWebSlow {
-                scopeLabel = en ? "API ok · Web slow" : "接口可达 · 网页偏慢"
-                scopeTone = "warn"
-            } else if extras.contains(where: { $0.status == "pass" }) {
-                scopeLabel = en ? "API & Web ok" : "接口 · 网页可达"
-                scopeTone = "pass"
-            } else {
-                scopeLabel = en ? "API reachable" : "接口可达"
-                scopeTone = "pass"
-            }
+            scopeLabel = en ? "API reachable" : "接口可达"
+            scopeTone = "pass"
         }
 
         let regionNote: String?
         let regionNoteIsAlert: Bool
-        if service.regionPolicy?.status == "unsupported" {
-            regionNote = en ? "Region unlisted" : "地区未列入支持名单"
-            regionNoteIsAlert = true
+        let exception = report.primaryChecks.first {
+            $0.mayBypassProxy && CheckClassification.serviceIds(for: $0).contains(service.id)
+        }
+        if let exception, let route = probeRoute(exception) {
+            let channel = exception.checkId == primary?.checkId ? (en ? "Primary" : "主探测") : (en ? "Auxiliary" : "辅助入口")
+            regionNote = en ? "\(channel) · \(route) · Verify egress" : "\(channel)\(route) · 出口待核"
+            regionNoteIsAlert = false
+        } else if service.regionPolicy?.status == "unsupported" {
+            regionNote = unlistedServices(report) == nil ? (en ? "Region unlisted" : "地区未列入支持名单") : nil
+            regionNoteIsAlert = regionNote != nil
         } else if service.regionPolicy?.basis == "account" {
             regionNote = en ? "Verify account region" : "账号关联地区待核"
             regionNoteIsAlert = false
@@ -1064,48 +922,42 @@ extension L10n {
             }
         }
 
-        let newConnText: String
-        let newConnTone: String
+        let speed = service.measuredSpeed
+        let newConnText = speed?.coldMs.map { "\($0)ms" } ?? "—"
+        let newConnTone = tierTone(speed?.coldTier)
         let reusedConnText: String
         let reusedConnTone: String
-
-        if let speed = service.speed, let cold = speed.coldMs, ["ttfb", "total"].contains(speed.metric) {
-            newConnText = "\(cold)ms"
-            newConnTone = tierTone(speed.coldTier)
-            if let warm = speed.warmMs {
-                reusedConnText = "\(warm)ms"
-                reusedConnTone = tierTone(speed.warmTier)
-            } else if speed.reasonCodes.contains("WARM_PROBE_FAILED") {
-                reusedConnText = en ? "Failed" : "失败"
-                reusedConnTone = "warn"
-            } else if speed.reasonCodes.contains("WARM_NOT_REUSED") {
-                reusedConnText = en ? "No reuse" : "未复用"
-                reusedConnTone = "normal"
-            } else {
-                reusedConnText = "—"
-                reusedConnTone = "normal"
-            }
+        if let warm = speed?.reusedMs {
+            reusedConnText = "\(warm)ms"
+            reusedConnTone = tierTone(speed?.warmTier)
+        } else if service.speed?.reasonCodes.contains("WARM_PROBE_FAILED") == true {
+            reusedConnText = en ? "Failed" : "失败"
+            reusedConnTone = "warn"
+        } else if service.speed?.reasonCodes.contains("WARM_NOT_REUSED") == true {
+            reusedConnText = en ? "No reuse" : "未复用"
+            reusedConnTone = "normal"
         } else {
-            newConnText = "—"
-            newConnTone = "normal"
-            if service.speed?.reasonCodes.contains("WARM_PROBE_FAILED") == true {
-                reusedConnText = en ? "Failed" : "失败"
-                reusedConnTone = "warn"
-            } else {
-                reusedConnText = "—"
-                reusedConnTone = "normal"
-            }
+            reusedConnText = "—"
+            reusedConnTone = "normal"
         }
 
-        var tipParts = [serviceChannels(service, in: report), speedLabel(service.speed)]
+        let totalFallback = speed?.metric == "total"
+            && report.targetServices.contains { $0.measuredSpeed?.metric == "ttfb" }
+        var tipParts = [serviceChannels(service, in: report), speedLabel(service.reached ? service.speed : nil)]
+        if let primary, let route = probeRoute(primary) {
+            tipParts.append(en ? "Primary probe · \(route) · Egress unverified"
+                               : "主探测 · \(route) · 服务实际出口未确认")
+        }
         if let policy = service.regionPolicy {
             tipParts.append(policyLabel(policy) + (policy.checkedAt.isEmpty ? "" : " · \(policy.checkedAt)"))
+            if !policy.source.isEmpty { tipParts.append(policy.source) }
         }
         return ServiceTableRowPresentation(
             scopeLabel: scopeLabel,
             scopeTone: scopeTone,
             regionNote: regionNote,
             regionNoteIsAlert: regionNoteIsAlert,
+            metricNote: totalFallback ? (en ? "Total" : "总耗时") : nil,
             newConnText: newConnText,
             newConnTone: newConnTone,
             reusedConnText: reusedConnText,

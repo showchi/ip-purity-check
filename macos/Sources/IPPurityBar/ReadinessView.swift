@@ -4,278 +4,347 @@ struct ReadinessView: View {
     let report: PurityReport
     let l: L10n
     var history: HistoryStatistics? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var expandedService: String?
+    @State private var showingRiskEvidence = false
+
+    private var positive: Color { colorScheme == .dark ? .green : Color(red: 0.02, green: 0.46, blue: 0.31) }
+    private var warning: Color { colorScheme == .dark ? .orange : Color(red: 0.64, green: 0.31, blue: 0.02) }
+    private var failure: Color { colorScheme == .dark ? .red : Color(red: 0.75, green: 0.16, blue: 0.15) }
+    private var gateway: Color { colorScheme == .dark ? .cyan : Color(red: 0.02, green: 0.37, blue: 0.71) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            if let risk = report.risk, let compact = l.compactRiskSummary(report), risk.observation != nil {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(compact.badge)
-                            .font(.caption2.bold())
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(riskColor(risk.level))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(riskColor(risk.level).opacity(0.14), in: Capsule())
-                        Text(compact.summary)
-                            .font(.caption.weight(.medium))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Text(compact.coverageShort)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Image(systemName: "info.circle")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .help(compact.tooltip)
-                    }
-                    if !compact.detail.isEmpty {
-                        Text(compact.detail)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(risk.sharing == "likely_shared" ? Color.orange : Color.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if report.usage != nil {
-                        Divider()
-                            .padding(.vertical, 1)
-                        VStack(alignment: .leading, spacing: 4) {
-                            if let agent = l.usageLabel("agent", in: report) {
-                                answer("terminal", l.en ? "Agent" : "日常 Agent", agent)
-                            }
-                            if let browser = l.compactBrowserAdvice(report, history: history) {
-                                answer("safari", l.en ? "Browser" : "浏览器", browser)
-                            }
-                            if let account = l.usageLabel("account", in: report) {
-                                answer("person.crop.circle", l.en ? "Primary" : "主力账号", account)
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
-            } else if let risk = report.risk, let coverage = report.coverage {
-                HStack(spacing: 6) {
-                    Image(systemName: risk.level == "unknown" ? "questionmark.circle" : "shield")
-                    Text(l.riskLabel(risk)).fontWeight(.semibold)
-                    if let score = risk.score {
-                        Text(l.en ? "Reputation \(score)/100" : "信誉 \(score)/100")
-                    }
-                    Spacer(minLength: 0)
-                    Text(l.riskCoverage(risk, coverage: coverage))
-                        .foregroundStyle(.secondary)
-                }
-                .font(.caption)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(riskColor(risk.level).opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
-                .help(l.en ? "\(coverage.reputationConfigured) databases configured" : "已配置 \(coverage.reputationConfigured) 个风险库")
-            }
-
-            let hasClientChecks = report.targetServices.contains { report.clientChecks?[$0.id] != nil }
-            let common = l.commonPolicy(report)
-            if hasClientChecks || common != nil {
-                HStack(spacing: 6) {
-                    if let common {
-                        Text(common)
-                    }
-                    if hasClientChecks {
-                        if common != nil { Text("·") }
-                        Text(l.clientScope(report))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            }
-
-            if !report.targetServices.isEmpty {
-                serviceComparisonTable
-            }
-
-            let notes = l.readinessNotes(report, history: history)
-            if !notes.isEmpty {
-                DisclosureGroup(l.en ? "Further checks (\(notes.count))" : "进一步排查（\(notes.count)）") {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(notes, id: \.self) { note in
-                            Label(note, systemImage: "info.circle")
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 4)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                }
-                .font(.caption.weight(.medium))
-            }
+        let notices = l.channelNotices(report, history: history)
+        let account = l.accountRecommendation(report, history: history)
+        VStack(alignment: .leading, spacing: 8) {
+            if account.isFailure { reputationSection(account) }
+            if !report.targetServices.isEmpty { serviceComparisonTable }
+            if !notices.isEmpty { noticeCard(notices, account: account) }
+            if !account.isFailure { reputationSection(account) }
         }
     }
 
-    private func answer(_ icon: String, _ title: String, _ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: icon)
-                .frame(width: 14)
-                .foregroundStyle(.secondary)
-            Text(title)
-                .fontWeight(.semibold)
-                .fixedSize()
-            Text(text)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder
+    private func reputationSection(_ account: L10n.AccountRecommendation) -> some View {
+        if let risk = report.risk, risk.observation != nil, let card = l.compactRiskSummary(report) {
+            reputationCard(risk, card, account: account)
+        } else if let risk = report.risk, let coverage = report.coverage {
+            HStack(spacing: 6) {
+                Image(systemName: risk.level == "unknown" ? "questionmark.circle" : "shield")
+                Text(l.riskLabel(risk)).fontWeight(.semibold)
+                if let score = risk.score {
+                    Text(l.en ? "Reputation \(score)/100" : "信誉 \(score)/100")
+                }
+                Spacer(minLength: 0)
+                Text(l.riskCoverage(risk, coverage: coverage))
+                    .foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(riskColor(risk.level).opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+            .help(l.en ? "\(coverage.reputationConfigured) databases configured" : "已配置 \(coverage.reputationConfigured) 个风险库")
         }
-        .font(.caption.monospacedDigit())
     }
 
     private var serviceComparisonTable: some View {
         let services = report.targetServices
-        let metrics = Set(services.compactMap { $0.speed?.metric }.filter { $0 == "ttfb" || $0 == "total" })
-        let allTotal = metrics == ["total"]
-        let mixedMetrics = metrics.count > 1
-        let newConnHelp: String
-        let reusedConnHelp: String
-        if allTotal {
-            newConnHelp = l.en ? "First request total latency (cold connection)" : "首次请求总耗时（冷连接）"
-            reusedConnHelp = l.en ? "Second request total latency (reused connection)" : "复用连接总耗时（热连接）"
-        } else if mixedMetrics {
-            newConnHelp = l.en ? "First request latency (TTFB or total fallback)" : "首次请求耗时（TTFB，部分回退总耗时）"
-            reusedConnHelp = l.en ? "Reused connection latency (TTFB or total fallback)" : "复用连接耗时（TTFB，部分回退总耗时）"
-        } else {
-            newConnHelp = l.en ? "First request TTFB (cold connection)" : "首次请求首字节耗时（冷连接 TTFB）"
-            reusedConnHelp = l.en ? "Second request TTFB (warm reused connection)" : "复用连接首字节耗时（热连接 TTFB）"
-        }
+        let timings = l.timingGroups(report)
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Text(l.en ? "Service" : "服务")
-                    .frame(width: 84, alignment: .leading)
-                Text(l.en ? "Reach" : "连接范围")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text(l.en ? "New conn" : "新建连接")
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .frame(width: 56, alignment: .trailing)
-                    .help(newConnHelp)
-                Text(l.en ? "Reused" : "复用连接")
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .frame(width: 56, alignment: .trailing)
-                    .help(reusedConnHelp)
-            }
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-
-            Divider()
-
-            ForEach(Array(services.enumerated()), id: \.element.id) { index, service in
-                serviceTableRowView(service)
-                if index < services.count - 1 {
-                    Divider()
-                        .padding(.leading, 10)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(l.en ? "Connections" : "服务连接")
+                    .font(.headline)
+                    .fixedSize()
+                Spacer(minLength: 0)
+                if let agent = l.agentSummary(report) {
+                    Text("Agent · " + agent)
+                        .font(.subheadline)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(.secondary)
                 }
             }
+            .padding(.bottom, 7)
+            tableHeading(metrics: Set(timings.map(\.id)))
+            ForEach(services) { service in
+                Divider()
+                serviceRow(service)
+            }
+            Divider()
+            timingRows(timings)
+            if let unlisted = l.unlistedServices(report) {
+                Text(unlisted)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(failure)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+            }
+            scope
         }
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .panelBackground()
     }
 
-    private func serviceTableRowView(_ service: ServiceReport) -> some View {
+    private func tableHeading(metrics: Set<String>) -> some View {
+        let basis: String
+        if metrics == ["total"] { basis = l.en ? "Total duration" : "请求总耗时" }
+        else if metrics.count > 1 { basis = l.en ? "TTFB unless marked Total" : "首字节耗时，回退项标注总耗时" }
+        else { basis = l.en ? "Time to first byte" : "首字节耗时" }
+        return HStack(spacing: 5) {
+            Text(l.en ? "Service" : "服务").frame(width: 86, alignment: .leading)
+            Text(l.en ? "Primary probe" : "主探测").frame(maxWidth: .infinity, alignment: .leading)
+            Text(l.en ? "New" : "新建连接").frame(width: 58, alignment: .trailing)
+            Text(l.en ? "Reused" : "复用连接").frame(width: 58, alignment: .trailing)
+            Color.clear.frame(width: 9, height: 1)
+        }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(.secondary)
+        .padding(.bottom, 4)
+        .help(basis)
+    }
+
+    private func serviceRow(_ service: ServiceReport) -> some View {
         let row = l.serviceTableRow(service, in: report)
-        let dotColor = toneColor(row.scopeTone)
-
+        let open = expandedService == service.id
         return VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .center, spacing: 6) {
+            Button {
+                expandedService = open ? nil : service.id
+            } label: {
                 HStack(spacing: 5) {
-                    Circle().fill(dotColor).frame(width: 7, height: 7)
                     Text(service.title)
-                        .font(.caption.weight(.semibold))
+                        .fontWeight(.semibold)
                         .lineLimit(1)
-                }
-                .frame(width: 84, alignment: .leading)
-
-                Text(row.scopeLabel)
-                    .font(.caption)
-                    .foregroundStyle(scopeTextColor(row.scopeTone))
-                    .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(width: 86, alignment: .leading)
+                    HStack(spacing: 4) {
+                        Image(systemName: symbol(row.scopeTone))
+                            .frame(width: 13)
+                        Text(row.scopeLabel)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let note = row.metricNote {
+                            Text(note).font(.caption.weight(.medium)).fixedSize().foregroundStyle(Color.secondary)
+                        }
+                    }
+                    .foregroundStyle(toneColor(row.scopeTone))
                     .frame(maxWidth: .infinity, alignment: .leading)
-
-                Text(row.newConnText)
-                    .font(.caption.monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .foregroundStyle(latencyColor(row.newConnTone))
-                    .frame(width: 56, alignment: .trailing)
-
-                Text(row.reusedConnText)
-                    .font(.caption.monospacedDigit())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .foregroundStyle(latencyColor(row.reusedConnTone))
-                    .frame(width: 56, alignment: .trailing)
+                    latency(row.newConnText, tone: row.newConnTone)
+                    latency(row.reusedConnText, tone: row.reusedConnTone)
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .frame(width: 9)
+                        .foregroundStyle(.secondary)
+                }
+                .font(.system(size: 12))
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help(row.tooltip)
+            .accessibilityHint(l.en ? "Show or hide channel and region details" : "展开或收起入口和地区详情")
 
-            if let regionNote = row.regionNote {
-                Text(regionNote)
-                    .font(.caption2.weight(row.regionNoteIsAlert ? .medium : .regular))
-                    .foregroundStyle(row.regionNoteIsAlert ? Color.red : Color.secondary)
-                    .padding(.leading, 12)
+            if let region = row.regionNote {
+                Text(region)
+                    .font(.caption.weight(row.regionNoteIsAlert ? .medium : .regular))
+                    .foregroundStyle(row.regionNoteIsAlert ? failure : Color.secondary)
             }
-
             if let test = report.clientChecks?[service.id] {
-                let verified = test.status == "verified"
-                Text("\(l.clientCheckLabel(test.status)) · \(test.elapsedMs)ms")
-                    .font(.caption2)
-                    .foregroundStyle(verified ? Color.green : Color.orange)
-                    .padding(.leading, 12)
+                Text(l.clientResult(test))
+                    .font(.caption)
+                    .foregroundStyle(test.status == "verified" ? positive : warning)
+            }
+            if open {
+                Text(row.tooltip)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 4)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .contentShape(Rectangle())
-        .help(row.tooltip)
+        .padding(.vertical, 5)
+    }
+
+    private func latency(_ value: String, tone: String) -> some View {
+        Text(value)
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.83)
+            .foregroundStyle(tone == "normal" ? Color.primary : toneColor(tone))
+            .frame(width: 58, alignment: .trailing)
+    }
+
+    private func timingRows(_ timings: [L10n.TimingGroup]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if timings.isEmpty {
+                Text(l.en ? "Speed · No valid timing" : "网络速度 · 暂无有效计时")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(timings) { group in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(l.en ? "Speed" : "网络速度").fontWeight(.semibold).fixedSize()
+                    if let scope = group.scope {
+                        Text(scope).foregroundStyle(.secondary).fixedSize()
+                    } else if let tier = group.displayTier {
+                        Text(l.speedTierLabel(tier))
+                            .fontWeight(.semibold)
+                            .foregroundStyle(tier == .sluggish ? failure : tier == .slow ? warning : positive)
+                            .fixedSize()
+                    }
+                    Text(group.summary)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .help(group.detail + (l.en ? "\nOverall tier requires both timings for every service. Model speed untested."
+                                           : "\n全部服务两种计时均有效时显示最慢档位，未测模型生成速度。"))
+            }
+        }
+        .font(.subheadline)
+        .padding(.top, 6)
+    }
+
+    private var scope: some View {
+        let hasClient = report.targetServices.contains { report.clientChecks?[$0.id] != nil }
+        let label = hasClient ? l.clientScope(report)
+            : (l.en ? "Network only · Sign-in and inference untested" : "仅测网络，未验证登录和模型调用")
+        let web = report.usage?["browser"]?.code == "responded"
+            ? (l.en ? "Web responded" : "网页入口有响应") : nil
+        let parts = [l.commonPolicy(report), web, label].compactMap { $0 }
+        return Text(parts.joined(separator: "   ·   "))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 4)
+            .help(l.en ? "Region lists use the observed IP. Actual service routes may differ."
+                       : "支持名单按查询出口比对，服务实际分流可能不同。")
+    }
+
+    private func noticeCard(_ notices: [L10n.ChannelNotice], account: L10n.AccountRecommendation) -> some View {
+        let isFailure = notices.contains(where: \.isFailure)
+        let hasChallenge = notices.contains { $0.kind == .challenge }
+        let tint = isFailure ? failure : warning
+        return VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(notices.enumerated()), id: \.offset) { _, notice in
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: notice.isFailure ? "exclamationmark.octagon" :
+                            notice.kind == .slow ? "clock" : "exclamationmark.triangle")
+                        .frame(width: 13)
+                        .foregroundStyle(notice.isFailure ? failure : warning)
+                    Text(notice.text)
+                        .fontWeight(notice.kind == .slow ? .regular : .medium)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if hasChallenge && !account.includesBrowserCheck {
+                Text(l.en ? "Verify in your usual browser." : "请在日常浏览器确认是否也要求验证。")
+                    .font(.subheadline)
+                    .padding(.leading, 20)
+            }
+        }
+        .font(.system(size: 12).monospacedDigit())
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.22), lineWidth: 0.7))
+    }
+
+    private func reputationFact(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).foregroundStyle(.secondary).frame(width: l.en ? 76 : 62, alignment: .leading)
+            Text(value).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func reputationCard(_ risk: IPRisk, _ card: L10n.CompactRiskPresentation,
+                                account: L10n.AccountRecommendation) -> some View {
+        let color = riskColor(risk.level)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(l.groupReputationTitle).font(.headline)
+                Text(card.badge)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(color.opacity(0.11), in: Capsule())
+                Spacer(minLength: 3)
+                Text(card.coverageShort)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Button {
+                    showingRiskEvidence.toggle()
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(l.en ? "Reputation evidence" : "信誉记录与来源")
+                .help(card.tooltip)
+                .popover(isPresented: $showingRiskEvidence) {
+                    Text(card.tooltip)
+                        .font(.subheadline)
+                        .frame(width: 312, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .padding()
+                }
+            }
+            reputationFact(l.en ? "Records" : "信誉记录", card.records)
+                .help(history.map(l.reputationHistory) ?? card.tooltip)
+            reputationFact(l.en ? "Network" : "网络属性", card.network)
+            reputationFact(l.en ? "Stability" : "出口稳定性", l.stabilitySummary(history))
+                .help(l.en ? "Requires at least 20 observations of the same IP and ASN over 24 hours or more on the same configuration."
+                           : "按同一配置比较 IP 和 ASN，至少 20 次可比观测且跨度满 24 小时才判断稳定性。")
+            Divider()
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(l.en ? "Primary account" : "主力账号").fontWeight(.semibold).fixedSize()
+                Text(account.action + " · " + account.reason)
+                    .foregroundStyle(account.isFailure ? failure : Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(l.en ? "Account verification frequency and restrictions remain unknown."
+                      : "探测无法预测账号验证频率和封控风险。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .panelBackground()
+    }
+
+    private func symbol(_ tone: String) -> String {
+        switch tone {
+        case "pass": return "checkmark.circle"
+        case "gateway": return "globe"
+        case "warn": return "exclamationmark.triangle"
+        case "fail": return "xmark.octagon"
+        default: return "questionmark.circle"
+        }
     }
 
     private func toneColor(_ tone: String) -> Color {
         switch tone {
-        case "pass": return .green
-        case "gateway": return .blue
-        case "warn": return .orange
-        case "fail": return .red
-        default: return .gray
-        }
-    }
-
-    private func scopeTextColor(_ tone: String) -> Color {
-        switch tone {
-        case "gateway": return .blue
-        case "warn": return .orange
-        case "fail": return .red
-        case "unknown": return .secondary
-        default: return .primary
-        }
-    }
-
-    private func latencyColor(_ tone: String) -> Color {
-        switch tone {
-        case "fast": return .green
-        case "warn": return .orange
-        case "fail": return .red
-        default: return .primary
+        case "pass", "fast": return positive
+        case "gateway": return gateway
+        case "warn": return warning
+        case "fail": return failure
+        default: return .secondary
         }
     }
 
     private func riskColor(_ level: String) -> Color {
         switch level {
-        case "low": return .green
-        case "elevated": return .orange
-        case "high", "critical": return .red
+        case "low": return positive
+        case "elevated": return warning
+        case "high", "critical": return failure
         default: return .secondary
         }
+    }
+}
+
+extension View {
+    func panelBackground() -> some View {
+        background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.12), lineWidth: 0.7))
     }
 }

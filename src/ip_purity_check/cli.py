@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import __version__
 from .client_checks import parse_client_checks, verify_clients
 from .evidence import (
+    IP_SOURCES,
     classify_ip_type,
     clean_str as _clean_str,
     merge_ipv4_observation as _merge_ipv4_observation,
@@ -74,9 +75,12 @@ from .risk_cache import (
     SCAMALYTICS_RISK_LEVELS, cached_risk_check, network_fields, risk_result, valid_network_fields,
 )
 from .system_proxy import (
+    PROBE_ROUTES,
     SYSTEM_MACOS_PAC_SOURCE,
     SYSTEM_MACOS_SOURCE,
     SystemProxyConfig,
+    failed_at_proxy,
+    probe_route,
     read_macos_system_proxy,
     resolve_url_proxy,
     select_system_proxy,
@@ -153,6 +157,9 @@ SERVICE_PROBES: List[Dict[str, str]] = [
         "kind": "web",
     },
 ]
+
+_API_URLS = frozenset(p["url"] for p in SERVICE_PROBES if p["kind"] == "api")
+_EFFECTIVE_MARK = "\n__CURL_EFFECTIVE__:"
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -274,6 +281,28 @@ def _split_curl_response(payload: str) -> Tuple[Dict[str, str], str]:
     return (_parse_headers(parts[0]), parts[1]) if len(parts) == 2 else ({}, payload)
 
 
+def _unexpected_api_origin(url: str, effective: str) -> bool:
+    if url not in _API_URLS:
+        return False
+    try:
+        target = urllib.parse.urlsplit(effective)
+        return (target.scheme != "https" or target.username is not None
+                or target.port not in (None, 443)
+                or (target.hostname or "").rstrip(".") != urllib.parse.urlsplit(url).hostname)
+    except ValueError:
+        return True
+
+
+def _strip_effective_url(url: str, payload: str) -> Tuple[str, bool]:
+    if url not in _API_URLS:
+        return payload, False
+    content, marker, final = payload.rpartition(_EFFECTIVE_MARK)
+    if not marker:
+        # 兼容旧版传输记录，没有最终地址时不能信任跨域跳转。
+        return payload, bool(re.search(r"(?im)^HTTP/\S+\s+3\d\d\b", payload))
+    return content, _unexpected_api_origin(url, final)
+
+
 def _http_via_curl(
     url: str,
     proxy: str,
@@ -295,6 +324,8 @@ def _http_via_curl(
         "\n__CURL_META__:%{http_code}:%{time_total}:%{time_connect}:"
         "%{time_appconnect}:%{time_starttransfer}:%{num_connects}:%{exitcode}"
     )
+    if url in _API_URLS:
+        cold_meta_fmt = _EFFECTIVE_MARK + "%{url_effective}" + cold_meta_fmt
     if warm_probe:
         # 两个响应可包含任意文本，使用本次请求专属分界，避免把第二个响应当成冷连正文。
         boundary = f"\n__CURL_WARM_RESPONSE_{secrets.token_hex(16)}__\n"
@@ -357,8 +388,9 @@ def _http_via_curl(
             config_lines.append(f'proxy = "{_escape_curl_config_value(proxy)}"')
         config_lines.extend(header_lines)
         config_lines.append("include")
+        effective = r"\n__CURL_EFFECTIVE__:%{url_effective}" if url in _API_URLS else ""
         config_lines.append(
-            'write-out = "\\n__CURL_WARM_META__:%{http_code}:%{time_total}:'
+            'write-out = "' + effective + '\\n__CURL_WARM_META__:%{http_code}:%{time_total}:'
             '%{time_starttransfer}:%{num_connects}:%{exitcode}"'
         )
         config_lines.append(f'url = "{_escape_curl_config_value(url)}"')
@@ -414,9 +446,11 @@ def _http_via_curl(
     if warm_probe and boundary in output:
         output, warm_payload = output.split(boundary, 1)
         if warm_exit_code == 0 and warm_http_status:
+            warm_payload, warm_mismatch = _strip_effective_url(url, warm_payload)
             warm_headers, warm_body = _split_curl_response(warm_payload)
             warm_response = HttpResponse(True, warm_http_status, headers=warm_headers, body=warm_body,
-                                         latency_ms=warm_latency_ms or 0, client_mode="curl")
+                                         latency_ms=warm_latency_ms or 0, client_mode="curl",
+                                         unexpected_origin=warm_mismatch)
 
     marker = "\n__CURL_META__:"
     status = 0
@@ -456,6 +490,7 @@ def _http_via_curl(
         payload = output
 
     # I02: 先解析可获得的最终响应头与正文，再结合冷请求 exitcode 判断，避免中途异常或热请求超时丢失已取得的冷探测证据
+    payload, unexpected_origin = _strip_effective_url(url, payload)
     resp_headers, body = _split_curl_response(payload) if include_headers else ({}, payload)
 
     effective_rc = cold_exitcode if cold_exitcode is not None else proc.returncode
@@ -469,6 +504,7 @@ def _http_via_curl(
             latency_ms=elapsed_ms,
             error=err,
             error_type=classify_transport_error(err, status=status, curl_rc=effective_rc),
+            unexpected_origin=unexpected_origin,
             client_mode="curl",
             connect_ms=connect_ms,
             tls_ms=tls_ms,
@@ -491,6 +527,7 @@ def _http_via_curl(
         warm_http_status=warm_http_status,
         warm_exit_code=warm_exit_code,
         warm_response=warm_response,
+        unexpected_origin=unexpected_origin,
     )
 
 
@@ -563,6 +600,7 @@ def _http_via_urllib(
                 status=status,
                 headers=resp_headers,
                 body=raw.decode("utf-8", errors="replace"),
+                unexpected_origin=_unexpected_api_origin(url, final_url),
                 error=error,
                 error_type="PROBE_ERROR" if error else "",
                 latency_ms=int((time.monotonic() - start) * 1000),
@@ -637,6 +675,7 @@ def _http_via_curl_cffi(
             status=int(resp.status_code),
             headers=resp_headers,
             body=resp.text or "",
+            unexpected_origin=_unexpected_api_origin(url, str(getattr(resp, "url", url))),
             latency_ms=int((time.monotonic() - start) * 1000),
             client_mode="browser-tls",
         )
@@ -1081,6 +1120,25 @@ def evaluate_service_probe(
     return result
 
 
+def _unexpected_api_content(resp: HttpResponse) -> bool:
+    """保护业务接口及 HTTP 200 探测。网关根路径预期的 404 可以是 HTML。"""
+    if resp.status == 404:
+        return False
+    media = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media in ("text/html", "application/xhtml+xml"):
+        return True
+    start = (resp.body or "").lstrip().removeprefix("\ufeff").lstrip()
+    # 401/405 可能只有一行带格式的错误说明，仍接受预期状态；完整页面或登录表单除外。
+    if re.match(r"(?is)^(?:<!--.*?-->\s*)*<\s*(?:!doctype\s+html|html|head|body|form|title|script)\b", start[:4096]):
+        return True
+    if resp.status != 200:
+        return False
+    # JSON 容器已由地区错误检查解析，残缺 JSON 另记为不可判定。
+    if start:
+        return not start.startswith(("{", "["))
+    return bool(media) and media != "application/json" and not media.endswith("+json")
+
+
 def _evaluate_service_probe_core(
     probe: Dict[str, str],
     resp: HttpResponse,
@@ -1091,12 +1149,24 @@ def _evaluate_service_probe_core(
     kind = probe["kind"]
     probe_id = probe["id"]
     effective_mode = resp.client_mode or client_mode
+
+    def unexpected_api(issue: str) -> CheckResult:
+        message = "最终响应来源不符" if issue == "origin" else "返回网页或非预期内容"
+        return _normalize_auxiliary_detector(CheckResult(
+            name=f"服务: {name}", id=probe_id, status="unknown", layer="detector",
+            summary=f"响应异常，{message}，待确认", reason_code="PROBE_ERROR",
+            latency_ms=resp.latency_ms, client_mode=effective_mode,
+            meta={"http_status": resp.status, "response_issue": issue},
+        ))
+
     if (resp.ok or resp.status) and not 100 <= resp.status <= 599:
         return _normalize_auxiliary_detector(CheckResult(
             name=f"服务: {name}", id=probe_id, status="unknown", layer="detector",
             summary="无有效 HTTP 状态，无法验证", reason_code="PROBE_ERROR",
             client_mode=effective_mode, meta={"invalid_response": True},
         ))
+    if schema_version == 3 and kind == "api" and resp.status and resp.unexpected_origin:
+        return unexpected_api("origin")
     if resp.status == 407:
         return CheckResult(
             name=f"服务: {name}",
@@ -1281,12 +1351,16 @@ def _evaluate_service_probe_core(
             penalty=0,
             id=probe_id, reason_code="PROBE_ERROR", layer="detector",
             latency_ms=resp.latency_ms, client_mode=effective_mode,
-            meta={"http_status": resp.status, "incomplete_response": True},
+            meta={"http_status": resp.status, "incomplete_response": True,
+                  **({"response_issue": "content"} if schema_version == 3 and kind == "api"
+                     and resp.ok and resp.status == 200 else {})},
         ))
 
     if kind == "api":
         expected = EXPECTED_API_STATUSES.get(probe_id, ()) if schema_version == 3 else (200, 400, 401, 404, 405)
         if resp.status in expected:
+            if schema_version == 3 and _unexpected_api_content(resp):
+                return unexpected_api("content")
             status_level = "pass" if resp.latency_ms < 2500 else "warn"
             penalty = 0 if status_level == "pass" else 3
             reason_map = {
@@ -1507,7 +1581,7 @@ def build_recommendations(report: Report) -> List[str]:
         recs.append("API 端点直接触发了 Cloudflare 质询，可能影响自动化调用，建议更换出口。")
     if report.proxy_source == SYSTEM_MACOS_SOURCE:
         if "CONNECT_REFUSED" in codes:
-            recs.append("当前经 macOS 系统代理探测但代理端口拒绝连接，请检查代理软件是否正在运行，或改用 --direct 直连探测。")
+            recs.append("请核实拒绝连接的位置，检查目标服务、系统代理及绕过规则。")
         recs.append("本次经 macOS 系统代理探测。终端未设置代理环境变量，若未开启 TUN，部分本机 CLI 或 SDK 可能仍走默认网络。")
     elif report.proxy_source == SYSTEM_MACOS_PAC_SOURCE:
         recs.append("检测到 macOS 已启用 PAC 自动代理，命令行探测无法执行 PAC 脚本，本次走默认网络。请使用 --proxy 显式指定代理端口。")
@@ -1970,12 +2044,13 @@ def run_all_checks(
     primary_probes = [p for p in SERVICE_PROBES if p["id"] in TARGET_PRIMARY_API_IDS]
     secondary_probes = [p for p in SERVICE_PROBES if p["id"] not in TARGET_PRIMARY_API_IDS]
     probe_resps: Dict[str, HttpResponse] = {}
+    routes = {p["id"]: resolve_url_proxy(p["url"], proxy, direct, system_proxy) for p in SERVICE_PROBES}
 
     if primary_probes:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(primary_probes)) as pool:
             f_primary = {}
             for p in primary_probes:
-                req_proxy, req_direct = resolve_url_proxy(p["url"], proxy, direct, system_proxy)
+                req_proxy, req_direct = routes[p["id"]]
                 f_primary[p["id"]] = pool.submit(
                     http_get,
                     p["url"],
@@ -2003,7 +2078,7 @@ def run_all_checks(
         )
         f_secondary = {}
         for p in secondary_probes:
-            req_proxy, req_direct = resolve_url_proxy(p["url"], proxy, direct, system_proxy)
+            req_proxy, req_direct = routes[p["id"]]
             f_secondary[p["id"]] = pool.submit(
                 http_get,
                 p["url"],
@@ -2066,8 +2141,21 @@ def run_all_checks(
 
     target_service_checks = [_safe_eval_probe(p) for p in SERVICE_PROBES]
     if isinstance(report, ReadinessReport):
+        for p, check in zip(SERVICE_PROBES, target_service_checks):
+            endpoint_proxy, endpoint_direct = routes[p["id"]]
+            route = probe_route(p["url"], endpoint_proxy, endpoint_direct, proxy_source)
+            check.meta = dict(check.meta or {}, probe_route=route)
+            if (route in ("system_proxy", "configured_proxy") and check.reason_code == "CONNECT_REFUSED"
+                    and failed_at_proxy(endpoint_proxy, probe_resps[p["id"]].error)):
+                check.meta["proxy_connection_failed"] = True
+        sources = []
+        for observation in v4.get("ip_sources", []):
+            host = observation["source"]
+            url = f"{IP_SOURCES[host]}://{host}/"
+            path = resolve_url_proxy(url, proxy, direct, system_proxy)
+            sources.append(dict(observation, probe_route=probe_route(url, *path, proxy_source)))
         checks.append(egress_observation(report, v4.get("country_trusted") is True,
-                                         bool(conflicts), source_error_detail, v4.get("ip_sources")))
+                                         bool(conflicts), source_error_detail, sources))
     elif not report.ipv4:
         checks.append(_derive_missing_ipv4_egress_check(target_service_checks, target_services, details=source_error_detail))
     elif not report.country:
@@ -2741,6 +2829,23 @@ def parse_recompute_input(data: Dict[str, Any]) -> Tuple[Report, List[CheckResul
             cleaned_meta = {}
             if v3 and cid == "egress_ip" and "ip_sources" in raw_meta:
                 cleaned_meta["ip_sources"] = validated_sources(raw_meta["ip_sources"])
+            if v3 and "response_issue" in raw_meta:
+                if cid not in EXPECTED_API_STATUSES or raw_meta["response_issue"] not in ("origin", "content"):
+                    raise ValueError(f"checks[{idx}].meta.response_issue 非法")
+                cleaned_meta["response_issue"] = raw_meta["response_issue"]
+            if v3 and "probe_route" in raw_meta:
+                route = raw_meta["probe_route"]
+                if cid not in ALL_SERVICE_ENDPOINT_IDS or route not in PROBE_ROUTES:
+                    raise ValueError(f"checks[{idx}].meta.probe_route 非法")
+                cleaned_meta["probe_route"] = route
+            if v3 and "proxy_connection_failed" in raw_meta:
+                if (raw_meta["proxy_connection_failed"] is not True
+                        or cleaned_meta.get("probe_route") not in ("system_proxy", "configured_proxy")
+                        or raw_meta.get("http_status") or "response_issue" in raw_meta
+                        or item.get("status") != "fail" or item.get("layer") != "L1"
+                        or item.get("reason_code") != "CONNECT_REFUSED"):
+                    raise ValueError(f"checks[{idx}].meta.proxy_connection_failed 非法")
+                cleaned_meta["proxy_connection_failed"] = True
             for mkey in ("http_status", "score", "reports", "observed_at"):
                 mval = raw_meta.get(mkey)
                 if mval is not None:

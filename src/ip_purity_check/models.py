@@ -193,6 +193,8 @@ class HttpResponse:
     warm_http_status: Optional[int] = None
     warm_exit_code: Optional[int] = None
     warm_response: Optional[HttpResponse] = field(default=None, repr=False)
+    # 只保留与请求源的比较结果。最终 URL 可能含临时票据。
+    unexpected_origin: bool = False
 
 
 @dataclass

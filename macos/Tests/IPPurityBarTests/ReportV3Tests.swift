@@ -73,6 +73,150 @@ final class ReportV3Tests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    func testVerificationPlanIsExplicitAndChecksExactlyTheSelectedResults() throws {
+        XCTAssertEqual(VerificationPlan().arguments, [])
+        XCTAssertEqual(VerificationPlan().timeout, 60)
+        let plan = VerificationPlan([.gemini, .codex, .gemini, .antigravity, .claude])
+        XCTAssertEqual(plan.arguments, ["--verify", "codex,claude,gemini,antigravity"])
+        XCTAssertGreaterThan(plan.timeout, 60 + 4 * 45)
+        let single = VerificationPlan([.claude])
+        var result = try report()
+        XCTAssertFalse(single.accepts(result))
+        XCTAssertTrue(VerificationPlan().accepts(result))
+        for status in ["verified", "missing", "timeout", "failed", "unexpected", "unavailable"] {
+            result.clientChecks = ["claude": ClientCheck(status: status, elapsedMs: 30)]
+            XCTAssertTrue(single.accepts(result))
+            XCTAssertFalse(VerificationPlan().accepts(result))
+            XCTAssertFalse(plan.accepts(result))
+        }
+        for (name, status, ms) in [("codex", "verified", 10), ("claude", "injected", 1),
+                                   ("claude", "verified", -1), ("claude", "verified", Int(Int32.max) + 1)] {
+            result.clientChecks = [name: ClientCheck(status: status, elapsedMs: ms)]
+            XCTAssertFalse(single.accepts(result))
+            XCTAssertFalse(VerificationPlan([.codex]).accepts(result), "Codex was not a target")
+        }
+    }
+
+    func testProcessArgumentsOnlyVerifyOnManualLaunchUsingIsolatedStub() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let stub = root.appendingPathComponent("src/ip_purity_check")
+        try manager.createDirectory(at: stub, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        try Data().write(to: stub.appendingPathComponent("__init__.py"))
+        try """
+            import json,sys
+            print(json.dumps(sys.argv[1:]))
+            """.write(to: stub.appendingPathComponent("__main__.py"), atomically: true, encoding: .utf8)
+        for plan in [VerificationPlan(), VerificationPlan([.gemini, .codex])] {
+            let data = try CheckerService.executeCLI(repoPath: root.path, proxy: "", abuseIPDBKey: "",
+                                                      scamalyticsURL: "", scamalyticsKey: "", ipqsKey: "",
+                                                      verification: plan)
+            XCTAssertEqual(try JSONDecoder().decode([String].self, from: data), ["--json"] + plan.arguments)
+            let replay = try CheckerService.recomputeViaCLI(inputData: Data("{}".utf8), repoPath: root.path)
+            XCTAssertEqual(try JSONDecoder().decode([String].self, from: replay), ["--recompute"])
+        }
+    }
+
+    func testMissingClientDoesNotReportACompletedRunOrSuggestSignIn() throws {
+        var input = try report()
+        input.clientChecks = ["claude": ClientCheck(status: "missing", elapsedMs: 2)]
+        input.usage = ["agent": UsageAdvice(code: "client", targets: ["claude"])]
+        let zh = L10n(en: false), en = L10n(en: true)
+        let missing = try XCTUnwrap(input.clientChecks?["claude"])
+        XCTAssertEqual(zh.clientResult(missing), "未找到客户端 · 请核对安装位置和 PATH")
+        XCTAssertFalse(zh.clientResult(missing).contains("ms"))
+        XCTAssertTrue(zh.clientResult(.init(status: "verified", elapsedMs: 978)).contains("978ms（含启动）"))
+        XCTAssertEqual(zh.agentSummary(input), "未找到 Claude 客户端，请核对安装位置和 PATH")
+        XCTAssertEqual(en.agentSummary(input), "Claude client not found; check install and PATH")
+        XCTAssertFalse(zh.agentSummary(input)?.contains("登录") ?? true)
+        XCTAssertFalse(en.agentSummary(input)?.contains("sign-in") ?? true)
+        input.clientChecks = ["claude": ClientCheck(status: "failed", elapsedMs: 800)]
+        XCTAssertEqual(zh.agentSummary(input), "Claude 客户端实测未通过，请核对登录和配置")
+    }
+
+    @MainActor
+    func testManualVerificationIsConsumedOnceEvenIfSupersededOrInterrupted() async throws {
+        for interrupted in [false, true] {
+            let service = CheckerService(credentials: StoredCredentials())
+            let plain = try report()
+            var verified = plain
+            verified.clientChecks = ["claude": ClientCheck(status: "verified", elapsedMs: 4321)]
+            var calls: [[String]] = []
+            var writes = 0
+            await service.runChecks(verifying: [.claude], using: { input in
+                calls.append(input.verification.arguments)
+                if calls.count == 1 {
+                    XCTAssertTrue(service.isVerifying)
+                    XCTAssertFalse(service.canStartVerification)
+                    XCTAssertFalse(service.startVerification([.codex]))
+                    await service.runChecks(verifying: [.gemini], using: { _ in XCTFail(); return plain }, persist: { _ in XCTFail() })
+                    service.requestCheckAfterSave()
+                    if interrupted { throw CancellationError() }
+                    return verified
+                }
+                XCTAssertFalse(service.isVerifying)
+                return plain
+            }, persist: { _ in writes += 1 })
+            XCTAssertEqual(calls, [["--verify", "claude"], []])
+            XCTAssertEqual(writes, 1)
+            XCTAssertFalse(service.isVerifying)
+            XCTAssertNil(service.report?.clientChecks)
+            XCTAssertNil(service.activeError)
+        }
+    }
+
+    @MainActor
+    func testVerificationDoesNotLeakIntoHistoryOrSubsequentRefresh() async throws {
+        let service = CheckerService(credentials: StoredCredentials())
+        let plain = try report()
+        XCTAssertFalse(service.canStartVerification)
+        service.report = plain
+        XCTAssertTrue(service.canStartVerification)
+        XCTAssertFalse(service.startVerification([]))
+        XCTAssertFalse(service.isChecking)
+        var verified = plain
+        verified.clientChecks = ["claude": ClientCheck(status: "verified", elapsedMs: 4321)]
+        await service.runChecks(verifying: [.claude], using: { input in
+            XCTAssertEqual(input.verification.arguments, ["--verify", "claude"])
+            return verified
+        }, persist: { saved in
+            guard let data = try? JSONEncoder().encode(saved) else { return XCTFail() }
+            let json = String(decoding: data, as: UTF8.self)
+            for key in ["clientChecks", "client_checks", "verification", "--verify"] {
+                XCTAssertFalse(json.contains(key))
+            }
+        })
+        XCTAssertEqual(service.report?.clientChecks?["claude"]?.status, "verified")
+        await service.runChecks(using: { input in
+            XCTAssertTrue(input.verification.arguments.isEmpty)
+            return plain
+        }, persist: { _ in })
+        XCTAssertNil(service.report?.clientChecks)
+        for missing in [false, true] {
+            await service.runChecks(verifying: [.claude], using: { _ in
+                if missing { return plain }
+                throw CheckerService.CLIExecutionError.failed(exitCode: 1, detail: "private client output")
+            }, persist: { _ in XCTFail() })
+            XCTAssertNil(service.report)
+            XCTAssertEqual(service.activeError, .verificationIncomplete)
+            XCTAssertFalse(service.errorMessage?.contains("private client output") ?? true)
+        }
+    }
+
+    @MainActor
+    func testReputationHistoryKeepsOnlyValidSourceTimestamps() async throws {
+        let service = CheckerService(credentials: StoredCredentials())
+        var input = try report()
+        input.checks.append(CheckItem(checkId: "ipqs", name: "IPQS", status: "warn", summary: "", details: "",
+            reasonCode: "DATA_QUALITY", layer: "reputation", meta: CheckMeta(observedAt: 1_795_000_001)))
+        input.checks.append(CheckItem(checkId: "abuseipdb", name: "AbuseIPDB", status: "pass", summary: "", details: "",
+            layer: "reputation", meta: CheckMeta(score: 0, reports: 0)))
+        await service.runChecks(using: { _ in input }, persist: { _ in })
+        let stored = try fields(XCTUnwrap(service.history.first))
+        XCTAssertEqual(stored["reputationObservedAt"] as? [String: Int], ["scamalytics": 1_795_000_000])
+    }
+
     @MainActor
     func testAmbiguousProxyCredentialsDoNotBecomeHistoryIdentitiesOrDrift() async throws {
         let ambiguous = ["http://sample_user:123#456@proxy.invalid:3128",
@@ -577,10 +721,23 @@ final class ReportV3Tests: XCTestCase {
         sysReport.reasonCodes = ["CONNECT_REFUSED", "IPV6_COUNTRY_MISMATCH"]
         let zhNotes = zh.readinessNotes(sysReport)
         let enNotes = en.readinessNotes(sysReport)
-        XCTAssertTrue(zhNotes.contains { $0.contains("代理端口拒绝连接") && !$0.contains("--direct") })
-        XCTAssertTrue(enNotes.contains { $0.contains("macOS system proxy refused connections") && !$0.contains("--direct") })
+        XCTAssertTrue(zhNotes.contains { $0.contains("拒绝连接的位置") })
+        XCTAssertTrue(enNotes.contains { $0.contains("source of the refusal") })
+        XCTAssertFalse(zh.proxyRoutePresentation(sysReport).isWarning)
         XCTAssertTrue(zhNotes.contains { $0.contains("终端未设置代理环境变量") })
         XCTAssertTrue(zhNotes.contains { $0.contains("出口观测不一致") })
+
+        let index = try XCTUnwrap(sysReport.checks.firstIndex { $0.checkId == "claude_api" })
+        for bypass in [true, false] {
+            sysReport.checks[index] = CheckItem(checkId: "claude_api", name: "Claude", status: "fail",
+                summary: "", details: "", reasonCode: "CONNECT_REFUSED", layer: "L1", clientMode: "curl",
+                meta: CheckMeta(probeRoute: bypass ? "system_bypass" : "system_proxy",
+                                proxyConnectionFailed: bypass ? nil : true))
+            XCTAssertEqual(zh.proxyRoutePresentation(sysReport).isWarning, !bypass)
+            XCTAssertEqual(zh.readinessNotes(sysReport).contains { $0.contains("代理端口连接失败") }, !bypass)
+            let row = zh.serviceTableRow(try XCTUnwrap(sysReport.targetServices.first), in: sysReport)
+            XCTAssertEqual(row.tooltip.contains("绕过系统代理"), bypass)
+        }
 
         sysData["proxy_source"] = "system (macOS PAC)"
         sysData["proxy_used"] = "none"
@@ -589,6 +746,24 @@ final class ReportV3Tests: XCTestCase {
         XCTAssertFalse(CheckerService.isSafariPathComparable(report: pacReport, customProxy: "", env: [:], systemBypass: .empty))
         XCTAssertTrue(zh.readinessNotes(pacReport).contains { $0.contains("PAC 自动代理") })
         XCTAssertTrue(en.readinessNotes(pacReport).contains { $0.contains("PAC auto-proxy") })
+    }
+
+    func testUnexpectedAPIOriginAndHTMLStayUnverifiedInBothLanguages() throws {
+        var input = try report(api: "unknown", advice: "unverified", verdict: "UNKNOWN")
+        let index = try XCTUnwrap(input.checks.firstIndex { $0.checkId == "claude_api" })
+        for issue in ["origin", "content"] {
+            input.checks[index] = CheckItem(checkId: "claude_api", name: "Claude", status: "unknown",
+                summary: "", details: "", reasonCode: "PROBE_ERROR", layer: "detector",
+                meta: CheckMeta(httpStatus: 200, responseIssue: issue, probeRoute: "system_proxy"))
+            let replay = try CheckerService.decodeReport(JSONEncoder().encode(input), recomputing: input)
+            let service = try XCTUnwrap(replay.targetServices.first)
+            let zh = L10n(en: false).serviceTableRow(service, in: replay)
+            let en = L10n(en: true).serviceTableRow(service, in: replay)
+            XCTAssertEqual(zh.scopeLabel, "响应异常")
+            XCTAssertEqual(zh.newConnText, "—")
+            XCTAssertTrue(zh.tooltip.contains(issue == "origin" ? "来源不符" : "内容不符"))
+            XCTAssertTrue(en.tooltip.contains(issue == "origin" ? "origin" : "content"))
+        }
     }
 
     func testParseSystemProxySettingsHandlesIPv6InvalidPortsAndBooleans() {
@@ -763,7 +938,7 @@ final class ReportV3Tests: XCTestCase {
         secretRaw["proxy_used"] = "http://alice:super-secret@proxy.invalid:3128"
         let secretRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: secretRaw))
         let secretRoute = zh.proxyRoutePresentation(secretRep)
-        XCTAssertEqual(secretRoute.label, "自定义 proxy.invalid:3128")
+        XCTAssertEqual(secretRoute.label, "手动代理 proxy.invalid:3128")
         XCTAssertFalse(secretRoute.tooltip.contains("super-secret"))
         XCTAssertFalse(secretRoute.tooltip.contains("alice"))
 
@@ -789,7 +964,8 @@ final class ReportV3Tests: XCTestCase {
         XCTAssertEqual(zh.proxyRoutePresentation(pacRep).label, "PAC 未执行")
         raw["proxy_source"] = "system/TUN (未检测到代理环境变量)"
         let tunRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: raw))
-        XCTAssertEqual(zh.proxyRoutePresentation(tunRep).label, "默认网络")
+        XCTAssertEqual(zh.proxyRoutePresentation(tunRep).label, "默认网络 / TUN")
+        XCTAssertTrue(zh.proxyRoutePresentation(tunRep).tooltip.contains("未验证 TUN"))
         XCTAssertEqual(en.proxyRoutePresentation(tunRep).label, "Default / TUN")
 
         // 3. 出口待核原因矩阵：仅明文 HTTP、GEO_DISAGREEMENT(含 source_conflict=true)、IPV6_COUNTRY_MISMATCH 不误伤、api.ipify.org、PAC 可达
@@ -837,12 +1013,15 @@ final class ReportV3Tests: XCTestCase {
         XCTAssertTrue(ipifyHint.label.contains("未返回地区信息"))
         XCTAssertFalse(ipifyHint.tooltip.contains("双源"))
 
-        // 4. 紧凑风险摘要：合并因果，去掉「共享程度未知」和重复「IPv6 未验证」，完整内容保留在 tooltip
+        // 4. 网络属性、共享证据和信誉记录分别展示，悬停能追溯来源
         let compactRisk = try XCTUnwrap(zh.compactRiskSummary(tunRep))
         XCTAssertEqual(compactRisk.badge, "轻度风险")
-        XCTAssertTrue(compactRisk.summary.contains("机房特征（AbuseIPDB）导致轻度风险"))
+        XCTAssertTrue(compactRisk.summary.contains("机房特征"))
+        XCTAssertTrue(compactRisk.summary.contains("共享未知"))
         XCTAssertTrue(compactRisk.summary.contains("举报与欺诈分无告警"))
-        XCTAssertTrue(compactRisk.detail.contains("AbuseIPDB 近 90 天举报 0 次"))
+        XCTAssertTrue(compactRisk.detail.contains("近 90 天举报 0 次"))
+        XCTAssertTrue(compactRisk.tooltip.contains("AbuseIPDB 近 90 天举报 0 次"))
+        XCTAssertTrue(compactRisk.tooltip.contains("AbuseIPDB · 机房特征"))
         XCTAssertFalse(compactRisk.detail.contains("共享程度未知"))
         XCTAssertFalse(compactRisk.detail.contains("IPv6 未验证"))
         XCTAssertTrue(compactRisk.tooltip.contains("共享程度未知"))
@@ -904,10 +1083,13 @@ final class ReportV3Tests: XCTestCase {
         tableRaw["services"] = tServices
         let tableRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: tableRaw))
 
-        let mergedZh = try XCTUnwrap(zh.compactBrowserAdvice(tableRep))
-        let mergedEn = try XCTUnwrap(en.compactBrowserAdvice(tableRep))
-        XCTAssertEqual(mergedZh, "Claude Web 触发质询（curl / Safari），请用日常浏览器复核")
-        XCTAssertEqual(mergedEn, "Claude Web challenged (curl / Safari). Verify in your usual browser.")
+        let notices = zh.channelNotices(tableRep)
+        XCTAssertEqual(notices.filter { $0.text.contains("Google 账号入口") }.count, 1)
+        XCTAssertEqual(notices.first?.text, "Google 账号入口 受阻")
+        XCTAssertTrue(notices.first?.isFailure == true)
+        XCTAssertTrue(notices.contains { $0.text.contains("Daily 仅网关可达，偏慢") })
+        XCTAssertEqual(notices.filter { $0.kind == .challenge }.map(\.text), ["Claude 网页探测遇到人机验证（curl / WebKit）"])
+        XCTAssertEqual(en.channelNotices(tableRep).first { $0.kind == .challenge }?.text, "Claude Web probe challenged (curl / WebKit)")
 
         // curl 连续 3 次而 Safari 仅 1 次时，不得把 3 次误归因到 Safari
         let now = Date()
@@ -926,28 +1108,35 @@ final class ReportV3Tests: XCTestCase {
                                    addressVerified: true, locationVerified: true)
         }
         let streakStats = try XCTUnwrap(HistoryStatistics(streakHistory, targets: ["claude"], now: now))
-        let splitStreakZh = try XCTUnwrap(zh.compactBrowserAdvice(tableRep, history: streakStats))
-        XCTAssertEqual(splitStreakZh, "Claude Web 触发质询（curl 连续 3 次 / Safari），请优先确认日常浏览器是否也反复要求验证")
+        let split = zh.channelNotices(tableRep, history: streakStats)
+        XCTAssertEqual(split.first { $0.kind == .challenge }?.text, "Claude 网页探测遇到人机验证（curl 连续 3 次 / WebKit）")
+        let equal = try XCTUnwrap(HistoryStatistics([streakHistory[0], streakHistory[0]], targets: ["claude"], now: now))
+        let same = zh.channelNotices(tableRep, history: equal)
+        XCTAssertEqual(same.first { $0.kind == .challenge }?.text, "Claude 网页连续 2 次探测遇到人机验证（curl / WebKit）")
 
         let claudeRow = zh.serviceTableRow(try XCTUnwrap(tableRep.targetServices.first { $0.id == "claude" }), in: tableRep)
-        XCTAssertEqual(claudeRow.scopeLabel, "接口可达 · 网页质询")
-        XCTAssertEqual(claudeRow.scopeTone, "warn")
+        XCTAssertEqual(claudeRow.scopeLabel, "接口可达")
+        XCTAssertEqual(claudeRow.scopeTone, "pass")
+        XCTAssertTrue(claudeRow.tooltip.contains("Web 质询"))
         XCTAssertEqual(claudeRow.newConnText, "988ms")
         XCTAssertEqual(claudeRow.newConnTone, "warn")
         XCTAssertEqual(claudeRow.reusedConnText, "145ms")
         XCTAssertEqual(claudeRow.reusedConnTone, "fast")
 
-        // google_oauth 是 Gemini 与 Antigravity 共享入口；此处同时验证两者受 google_oauth fail 影响（且优先于 daily warn）
+        // google_oauth 是 Gemini 与 Antigravity 共享入口；入口受阻不能改变网关的实测结果
         let geminiRow = zh.serviceTableRow(try XCTUnwrap(tableRep.targetServices.first { $0.id == "gemini" }), in: tableRep)
-        XCTAssertEqual(geminiRow.scopeLabel, "仅网关 · 入口受阻")
-        XCTAssertEqual(geminiRow.scopeTone, "fail")
+        XCTAssertEqual(geminiRow.scopeLabel, "仅网关可达")
+        XCTAssertEqual(geminiRow.scopeTone, "gateway")
+        XCTAssertTrue(geminiRow.tooltip.contains("Google 账号入口 受阻"))
         XCTAssertEqual(geminiRow.newConnText, "290ms")
         XCTAssertEqual(geminiRow.newConnTone, "fast")
 
-        // Antigravity: daily warn + oauth fail 必须优先显示红灯 fail，并保留「账号关联地区待核」
+        // Antigravity: Daily 偏慢与 OAuth 拒绝都保留在明细，主表保留「账号关联地区待核」
         let antiRow = zh.serviceTableRow(try XCTUnwrap(tableRep.targetServices.first { $0.id == "antigravity" }), in: tableRep)
-        XCTAssertEqual(antiRow.scopeLabel, "仅网关 · 入口受阻")
-        XCTAssertEqual(antiRow.scopeTone, "fail")
+        XCTAssertEqual(antiRow.scopeLabel, "仅网关可达")
+        XCTAssertEqual(antiRow.scopeTone, "gateway")
+        XCTAssertTrue(antiRow.tooltip.contains("Daily 仅网关可达，偏慢"))
+        XCTAssertTrue(antiRow.tooltip.contains("Google 账号入口 受阻"))
         XCTAssertEqual(antiRow.regionNote, "账号关联地区待核")
         XCTAssertFalse(antiRow.regionNoteIsAlert)
 
@@ -1048,8 +1237,9 @@ final class ReportV3Tests: XCTestCase {
         XCTAssertEqual(authGemini.scopeTone, "warn")
 
         let warnAnti = zh.serviceTableRow(try XCTUnwrap(edgeRep.targetServices.first { $0.id == "antigravity" }), in: edgeRep)
-        XCTAssertEqual(warnAnti.scopeLabel, "仅网关 · 入口限流")
-        XCTAssertEqual(warnAnti.scopeTone, "warn")
+        XCTAssertEqual(warnAnti.scopeLabel, "仅网关可达")
+        XCTAssertEqual(warnAnti.scopeTone, "gateway")
+        XCTAssertTrue(warnAnti.tooltip.contains("Google 账号入口 限流"))
 
         // 离线空 IPv4 不得误报 IPv4 地区待核；未知首库应回退次库网络属性
         var emptyIPRaw = try fields(report(ipv4: ""))
@@ -1064,7 +1254,7 @@ final class ReportV3Tests: XCTestCase {
         XCTAssertNil(zh.egressStatusHint(emptyIPRep))
         XCTAssertEqual(zh.networkTypePresentation(emptyIPRep).label, "机房特征")
 
-        // 覆盖非慢告警优先于 SLOW_RESPONSE（gateway 5xx + daily slow；非网关 API slow + web 5xx）及 browser-tls fail 态质询
+        // 网页 5xx、Daily 偏慢及 browser-tls 质询不覆盖主接口状态
         var prioRaw = cleanRaw
         prioRaw["verdict"] = "WARN"
         var prioChecks = try XCTUnwrap(prioRaw["checks"] as? [[String: Any]])
@@ -1090,15 +1280,59 @@ final class ReportV3Tests: XCTestCase {
         let prioRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: prioRaw))
 
         let anti5xxRow = zh.serviceTableRow(try XCTUnwrap(prioRep.targetServices.first { $0.id == "antigravity" }), in: prioRep)
-        XCTAssertEqual(anti5xxRow.scopeLabel, "仅网关 · 入口异常")
-        XCTAssertEqual(anti5xxRow.scopeTone, "warn")
+        XCTAssertEqual(anti5xxRow.scopeLabel, "仅网关可达")
+        XCTAssertEqual(anti5xxRow.scopeTone, "gateway")
+        XCTAssertTrue(anti5xxRow.tooltip.contains("Google 账号入口 服务异常"))
 
         let claude5xxRow = zh.serviceTableRow(try XCTUnwrap(prioRep.targetServices.first { $0.id == "claude" }), in: prioRep)
-        XCTAssertEqual(claude5xxRow.scopeLabel, "接口可达 · 网页异常")
+        XCTAssertEqual(claude5xxRow.scopeLabel, "接口可达 · 偏慢")
         XCTAssertEqual(claude5xxRow.scopeTone, "warn")
+        XCTAssertTrue(claude5xxRow.tooltip.contains("Web 服务异常"))
 
         let codexFailChalRow = zh.serviceTableRow(try XCTUnwrap(prioRep.targetServices.first { $0.id == "codex" }), in: prioRep)
-        XCTAssertEqual(codexFailChalRow.scopeLabel, "接口可达 · 网页质询")
-        XCTAssertEqual(codexFailChalRow.scopeTone, "fail")
+        XCTAssertEqual(codexFailChalRow.scopeLabel, "接口可达")
+        XCTAssertEqual(codexFailChalRow.scopeTone, "pass")
+        XCTAssertTrue(codexFailChalRow.tooltip.contains("Web 质询"))
+    }
+
+    func testHeaderWarningSummaryPrioritizesSpecificReasons() throws {
+        let zh = L10n(en: false), en = L10n(en: true)
+        let passRep = try report(verdict: "PASS")
+        XCTAssertNil(zh.headerWarningSummary(passRep))
+        let failRep = try report(api: "fail", verdict: "FAIL")
+        XCTAssertNil(zh.headerWarningSummary(failRep))
+
+        var warnRep = try report(verdict: "WARN")
+        warnRep.reasonCodes = ["SLOW_RESPONSE", "WEB_CHALLENGE", "REGION_UNKNOWN", "PROXY_ROUTE_EXCEPTION"]
+        warnRep.risk = IPRisk(level: "elevated", score: nil, evidenceLevel: "partial",
+                              reasonCodes: ["HOSTING_NETWORK"], providersTotal: 3,
+                              observation: "no_alert", networkTypes: nil, sharing: "unknown")
+        let zhWarn = try XCTUnwrap(zh.headerWarningSummary(warnRep))
+        XCTAssertEqual(zhWarn.short, "代理分流待核")
+        XCTAssertTrue(zhWarn.detail.contains("代理分流待核 · 触发质询 · IP 轻度风险 · 响应偏慢"))
+        XCTAssertFalse(zhWarn.detail.contains("地区待核"))
+        let enWarn = try XCTUnwrap(en.headerWarningSummary(warnRep))
+        XCTAssertEqual(enWarn.short, "Proxy bypass")
+        XCTAssertTrue(enWarn.detail.contains("Challenged"))
+
+        var regionWarn = warnRep
+        regionWarn.reasonCodes = ["SLOW_RESPONSE", "REGION_UNSUPPORTED"]
+        XCTAssertEqual(zh.headerWarningSummary(regionWarn)?.short, "地区受限")
+        XCTAssertEqual(en.headerWarningSummary(regionWarn)?.short, "Region unlisted")
+
+        var transportWarn = try report(verdict: "WARN")
+        transportWarn.reasonCodes = ["WEB_TIMEOUT"]
+        XCTAssertEqual(zh.headerWarningSummary(transportWarn)?.short, "入口连接失败")
+        XCTAssertEqual(en.headerWarningSummary(transportWarn)?.short, "Entry network error")
+        XCTAssertTrue(zh.headerWarningSummary(transportWarn)?.detail.contains("入口连接失败 · 风险库不全") == true)
+
+        var fallbackRaw = try fields(report(verdict: "WARN"))
+        fallbackRaw["coverage"] = ["core_passed": 4, "core_total": 4, "ipv6_verified": true,
+                                   "reputation_configured": 3, "reputation_succeeded": 3]
+        fallbackRaw["reason_codes"] = ["RECOMPUTE_UNAVAILABLE"]
+        let fallbackWarn = try JSONDecoder().decode(PurityReport.self,
+                                                    from: JSONSerialization.data(withJSONObject: fallbackRaw))
+        XCTAssertEqual(zh.headerWarningSummary(fallbackWarn)?.short, "本地保守合并")
+        XCTAssertEqual(en.headerWarningSummary(fallbackWarn)?.short, "Local fallback")
     }
 }

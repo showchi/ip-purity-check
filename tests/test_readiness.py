@@ -31,6 +31,49 @@ def curl_check(warm=401, exit_code=0, cold=401, new_connections=0):
 
 
 class TestV3Probes(unittest.TestCase):
+    def test_foreign_origin_and_html_are_not_api_or_speed_evidence(self):
+        probe = PROBES["openai_api"]
+        portal = "https://login.example.invalid/welcome?ticket=do-not-store"
+        for final, content_type, body, issue in (
+            (portal, "application/json", "{}", "origin"),
+            (portal, "text/html", "<html>Login</html>", "origin"),
+            (probe["url"], "text/html; charset=UTF-8", "Maintenance", "content"),
+            (probe["url"], "application/json", "  <!doctype html><body>Login</body>", "content"),
+            (probe["url"], "application/json", "<div>Please sign in</div>", "content"),
+            (probe["url"], "application/json", "Temporarily unavailable", "content"),
+            (probe["url"], "", "Maintenance", "content"),
+            (probe["url"], "application/json", '{"data":', "content"),
+            (probe["url"], "application/json", '{"data":[]}', None),
+        ):
+            with self.subTest(issue=issue, content_type=content_type):
+                payload = (f"HTTP/2 200\ncontent-type: {content_type}\n\n{body}"
+                           f"\n__CURL_EFFECTIVE__:{final}\n__CURL_META__:200:0.32:0.04:0.18:0.31:1:0")
+                with patch("shutil.which", return_value="/test/curl"), patch("subprocess.run",
+                        return_value=SimpleNamespace(stdout=payload, stderr="", returncode=0)) as run:
+                    response = cli.http_get(probe["url"], "", True, include_headers=True)
+                api = cli.evaluate_service_probe(probe, response)
+                d = sample("JP", targets=("codex",))
+                d["checks"][2] = asdict(api)
+                report = cli.recompute_report_from_dict(d)
+                service = report.services[0]
+                self.assertEqual(service.expected_response, issue is None)
+                self.assertEqual(service.speed.cold_ms, None if issue else 310)
+                self.assertEqual(api.meta.get("response_issue"), issue)
+                self.assertIn("%{url_effective}", run.call_args.args[0][run.call_args.args[0].index("-w") + 1])
+                self.assertNotIn("do-not-store", json.dumps(asdict(report)))
+                if issue:
+                    self.assertEqual((api.status, report.verdict), ("unknown", "UNKNOWN"))
+                    self.assertIn("响应异常", cli.format_report(report, False))
+                    self.assertEqual(report, cli.recompute_report_from_dict(asdict(report)))
+
+    def test_foreign_api_407_cannot_claim_our_proxy_needs_authentication(self):
+        probe = PROBES["openai_api"]
+        for foreign in (True, False):
+            response = cli.HttpResponse(True, 407, unexpected_origin=foreign, client_mode="curl")
+            api = cli.evaluate_service_probe(probe, response)
+            self.assertEqual(api.reason_code, "PROBE_ERROR" if foreign else "PROXY_AUTH_REQUIRED")
+            self.assertEqual(api.meta.get("response_issue"), "origin" if foreign else None)
+
     def test_expected_warm_http_can_still_be_a_denial_or_challenge(self):
         from ip_purity_check.scoring import assess_speed
 
@@ -38,11 +81,15 @@ class TestV3Probes(unittest.TestCase):
             (401, "content-type: application/json", '{"error":{"code":"unsupported_country"}}', "API_ACCESS_DENIED"),
             (200, "cf-mitigated: challenge", "sensitive warm body", "API_CHALLENGE"),
             (401, "content-type: application/json", '{"error":"missing key"}', None),
+            (200, "content-type: text/html", "<html>Maintenance</html>", "PROBE_ERROR"),
+            (200, "content-type: application/json", "<div>Sign in</div>", "PROBE_ERROR"),
+            (200, "content-type: application/json", "Maintenance", "PROBE_ERROR"),
         ):
             with self.subTest(reason=reason):
                 def run(cmd, **kwargs):
                     cold = cmd[cmd.index("-w") + 1]
                     self.assertIn("include", kwargs["input"].split("\nnext\n")[1].splitlines())
+                    self.assertIn("%{url_effective}", kwargs["input"].split("\nnext\n")[1])
                     delimiter = cold.split("%{exitcode}", 1)[1]
                     self.assertTrue(delimiter)
                     return SimpleNamespace(stderr="", returncode=0, stdout=(
@@ -66,6 +113,26 @@ class TestV3Probes(unittest.TestCase):
                 self.assertEqual(report.services[0].speed, assess_speed(api))
                 self.assertNotIn(body, json.dumps(asdict(report)))
                 self.assertEqual(report, cli.recompute_report_from_dict(asdict(report)))
+
+    def test_unrelated_warm_origin_and_gateway_404_are_distinct(self):
+        from ip_purity_check.scoring import assess_speed
+        p = PROBES["google_gemini_api"]
+        def fake(cmd, **kwargs):
+            delimiter = cmd[cmd.index("-w") + 1].split("%{exitcode}", 1)[1]
+            return SimpleNamespace(stderr="", returncode=0, stdout=(
+                "HTTP/2 404\ncontent-type: text/html\n\n<html>Not found</html>"
+                f"\n__CURL_EFFECTIVE__:{p['url']}\n__CURL_META__:404:0.33:0.04:0.18:0.31:1:0"
+                f"{delimiter}HTTP/2 404\ncontent-type: application/json\n\n{{}}"
+                "\n__CURL_EFFECTIVE__:https://other.invalid/\n__CURL_WARM_META__:404:0.11:0.09:0:0"
+            ))
+        with patch("shutil.which", return_value="/test/curl"), patch("subprocess.run", side_effect=fake):
+            resp = cli.http_get(p["url"], "", True, include_headers=True, warm_probe=True)
+        checked = cli.evaluate_service_probe(p, resp)
+        self.assertEqual(checked.status, "pass")
+        self.assertEqual(checked.timing.get("warm_reason_code"), "PROBE_ERROR")
+        self.assertEqual(assess_speed(checked).cold_ms, 310)
+        self.assertIsNone(assess_speed(checked).warm_ms)
+        self.assertNotIn("other.invalid", json.dumps(asdict(checked)))
 
     def test_warm_result_survives_transport_and_serialization(self):
         for code, rc in ((401, 0), (403, 0), (429, 0), (503, 0), (0, 28)):

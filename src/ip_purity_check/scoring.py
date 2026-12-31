@@ -299,7 +299,7 @@ def has_expected_response(api: Optional[CheckResult]) -> bool:
     return ((api.status, api.reason_code) in (("pass", ""), ("warn", "SLOW_RESPONSE"))
             and meta.get("http_status") in EXPECTED_API_STATUSES.get(api.id, ())
             and not any(meta.get(k) for k in ("region_denied", "partial_response", "incomplete_response",
-                                              "unexpected_status", "invalid_response")))
+                                              "unexpected_status", "invalid_response", "response_issue")))
 
 
 def _phase_tier(ms: int, *, warm: bool) -> str:

@@ -6,6 +6,8 @@ import ipaddress
 import re
 from typing import Any, Dict, List, Optional
 
+from .system_proxy import PROBE_ROUTES
+
 HOSTING_KEYWORDS = (
     "amazon", "aws", "google cloud", "google llc", "microsoft", "azure",
     "digitalocean", "vultr", "linode", "akamai connected cloud", "hetzner",
@@ -73,7 +75,13 @@ def validated_sources(raw: Any) -> List[Dict[str, str]]:
                 or (not country and row.get("country") != "") or (source == "api.ipify.org" and country)):
             raise ValueError("ip_sources 出口来源、地址或地区无效")
         seen.add(source)
-        sources.append({"source": source, "ipv4": ip, "country": country})
+        observation = {"source": source, "ipv4": ip, "country": country}
+        if "probe_route" in row:
+            route = row["probe_route"]
+            if route not in PROBE_ROUTES or route.startswith("webkit_"):
+                raise ValueError("ip_sources 查询路径无效")
+            observation["probe_route"] = route
+        sources.append(observation)
     return sources
 
 

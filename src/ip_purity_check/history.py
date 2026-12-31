@@ -16,9 +16,12 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urlsplit
 
 from .models import (
-    ALL_SERVICE_ENDPOINT_IDS, PROBE_CLIENTS, SERVICE_ENDPOINTS_MAP, TRANSPORT_FAIL_CODES, ReadinessReport,
+    ALL_SERVICE_ENDPOINT_IDS, EXPECTED_API_STATUSES, PROBE_CLIENTS, REPUTATION_CHECK_IDS,
+    SERVICE_ENDPOINTS_MAP, TRANSPORT_FAIL_CODES, ReadinessReport,
     has_endpoint_evidence, is_scorable_check, target_endpoint_ids,
 )
+from .risk_cache import valid_risk_meta
+from .scoring import has_expected_response
 from .system_proxy import (
     SYSTEM_MACOS_PAC_SOURCE, SYSTEM_MACOS_SOURCE, SystemProxyConfig, bypass_fingerprint_parts,
 )
@@ -26,6 +29,7 @@ from .system_proxy import (
 _MAX_RUNS = 1000
 _DAYS = 30
 MIN_SAMPLES = 20
+RECENT_DAYS = 7
 _RESPONSE_ERRORS = ("API_ACCESS_DENIED", "WEB_ACCESS_DENIED", "SERVICE_RATE_LIMITED",
                     "SERVICE_UNAVAILABLE", "PROBE_ERROR")
 
@@ -79,14 +83,17 @@ def _samples(report: ReadinessReport) -> list:
     speeds = {SERVICE_ENDPOINTS_MAP[s.id]["primary_api"]: s.speed for s in report.services}
     result = []
     for c in report.checks:
-        if (c.id not in ALL_SERVICE_ENDPOINT_IDS or c.client_mode not in PROBE_CLIENTS or not has_endpoint_evidence(c)
-                or c.layer not in ("L1", "L2")):
+        if c.id not in ALL_SERVICE_ENDPOINT_IDS or c.client_mode not in PROBE_CLIENTS or not is_scorable_check(c):
             continue
         meta = c.meta or {}
+        anomaly = (c.layer == "detector" and c.reason_code == "PROBE_ERROR" and c.status in ("warn", "unknown")
+                   and c.id in EXPECTED_API_STATUSES and meta.get("response_issue") in ("origin", "content"))
+        if not anomaly and (not has_endpoint_evidence(c) or c.layer not in ("L1", "L2")):
+            continue
         # 完整的非预期 HTTP 状态也收到了响应。残缺响应和探测器异常不计入分母。
         if any(meta.get(key) for key in ("partial_response", "incomplete_response", "invalid_response")):
             continue
-        if c.reason_code == "PROBE_ERROR" and not (c.layer == "L1" and meta.get("unexpected_status") is True):
+        if c.reason_code == "PROBE_ERROR" and not anomaly and not (c.layer == "L1" and meta.get("unexpected_status") is True):
             continue
         code = meta.get("http_status")
         received = type(code) is int and 100 <= code <= 599 and code != 407
@@ -95,19 +102,57 @@ def _samples(report: ReadinessReport) -> list:
         if not failed and not received and not (
                 c.id == "claude_web_safari" and (challenged or c.reason_code == "WEB_OK")):
             continue
-        speed = speeds.get(c.id)
+        expected = has_expected_response(c) if c.id in speeds else None
+        speed = speeds.get(c.id) if expected else None
         issue = c.reason_code if received and c.reason_code in _RESPONSE_ERRORS else None
         result.append([c.id, c.client_mode, failed, challenged,
                        speed.metric if speed else None, speed.cold_ms if speed else None,
                        speed.warm_ms if speed else None, bool(speed and "WARM_PROBE_FAILED" in speed.reason_codes),
-                       issue])
+                       issue, expected])
     return result
+
+
+def _reputation_times(report: ReadinessReport, now: int) -> Dict[str, int]:
+    """仅保留有效来源及原始观测时刻。重复缓存不产生新的信誉证据。"""
+    observations = {}
+    for c in report.checks:
+        if (c.id not in REPUTATION_CHECK_IDS or c.layer != "reputation" or not is_scorable_check(c)
+                or c.status not in ("pass", "warn", "fail") or c.reason_code == "DATA_QUALITY"):
+            continue
+        meta = dict(c.meta or {})
+        observed = meta.pop("observed_at", None)
+        meta.pop("cached", None)
+        if (type(observed) is int and 0 < observed <= now and now - observed <= _DAYS * 86400
+                and valid_risk_meta(c.id, meta)):
+            observations[c.id] = observed
+    return observations
 
 
 def _distribution(values: List[int]) -> dict:
     n = len(values)
     return {"n": n, "median": median(values) if n else None,
             "p95": sorted(values)[(95 * n + 99) // 100 - 1] if n >= MIN_SAMPLES else None}
+
+
+def _window(samples: list) -> dict:
+    # 旧样本没有记录是否符合预期，不能用耗时反推，也不能计为失败。
+    known = [s[9] for s in samples if len(s) > 9 and type(s[9]) is bool]
+    timings: dict = {}
+    for sample in samples:
+        metric, cold, warm, second_failure = sample[4:8]
+        if metric not in ("ttfb", "total") or type(cold) is not int or cold <= 0:
+            continue
+        times = timings.setdefault(metric, {"cold": [], "warm": []})
+        times["cold"].append(cold)
+        if type(warm) is int and warm > 0 and not second_failure:
+            times["warm"].append(warm)
+    return {
+        "attempts": len(samples), "responses": sum(not s[2] for s in samples),
+        "challenges": sum(bool(s[3]) for s in samples),
+        "expected_responses": sum(known), "expected_observations": len(known),
+        "timings": {metric: {phase: _distribution(ms) for phase, ms in times.items()}
+                    for metric, times in timings.items()},
+    }
 
 
 def _summarize(rows: list, report: ReadinessReport) -> Dict[str, Any]:
@@ -130,15 +175,31 @@ def _summarize(rows: list, report: ReadinessReport) -> Dict[str, Any]:
 
     # 从本次向前计数。漏测、更换客户端和切换出口都中断连续记录。
     pairs: dict = {}
-    for offset, (timestamp, ip, _, _, samples, _) in enumerate(reversed(rows)):
+    recent: dict = {}
+    observed = {key: set() for key in REPUTATION_CHECK_IDS}
+    missing_times = 0
+    latest = rows[-1][0]
+    for offset, (timestamp, ip, _, _, samples, _, reputation) in enumerate(reversed(rows)):
         if ip != report.ipv4:
             continue
+        times = json.loads(reputation or "{}")
+        has_time = False
+        for key, values in observed.items():
+            when = times.get(key) if isinstance(times, dict) else None
+            if type(when) is int and when > 0 and latest - _DAYS * 86400 <= when <= timestamp:
+                values.add(when)
+                has_time = True
+        missing_times += int(not has_time)
         for sample in json.loads(samples):
             # 最初的八列没有记录 HTTP 异常类型，保留已有计数，不补推旧状态。
             endpoint, client, failed, challenged, metric, cold, warm, second_failure = sample[:8]
             issue = sample[8] if len(sample) > 8 else None
             if endpoint not in endpoints or client not in PROBE_CLIENTS:
                 continue
+            if timestamp >= latest - RECENT_DAYS * 86400:
+                window = recent.setdefault((endpoint, client), [])
+                if len(window) < 2 * MIN_SAMPLES:
+                    window.append(sample)
             item = grouped.setdefault((endpoint, client), {
                 "endpoint": endpoint, "client": client, "attempts": 0, "connection_failures": 0,
                 "challenges": 0, "challenge_streak": 0, "response_errors": {}, "second_failures": 0,
@@ -160,7 +221,10 @@ def _summarize(rows: list, report: ReadinessReport) -> Dict[str, Any]:
                 if type(warm) is int and warm > 0 and not second_failure:
                     times["warm"].append(warm)
                     pairs.setdefault((client, metric), []).append((cold, warm))
-    for item in grouped.values():
+    for key, item in grouped.items():
+        window = recent.get(key, [])
+        item["recent"] = _window(window[:MIN_SAMPLES])
+        item["previous"] = _window(window[MIN_SAMPLES:])
         item["responses"] = item["attempts"] - item["connection_failures"]
         for times in item["timings"].values():
             for phase in ("cold", "warm"):
@@ -177,7 +241,8 @@ def _summarize(rows: list, report: ReadinessReport) -> Dict[str, Any]:
         "asn_observations": sum(bool(r[2]) for r in rows), "country_observations": sum(bool(r[3]) for r in rows),
         "asn_changes": changes(2), "country_changes": changes(3), "endpoints": list(grouped.values()),
         "geo_candidates": candidates, "geo_streak": geo_streak, "geo_missing_runs": geo_missing_runs,
-        "timing_means": means,
+        "timing_means": means, "reputation_counts": {k: len(v) for k, v in observed.items() if v},
+        "runs_without_reputation_time": missing_times,
     }
 
 
@@ -231,17 +296,21 @@ def record_history(
             # 等待写锁时其他进程可能已写入，清理时以取得锁之后的时间为准。
             now = int(time.time())
             db.execute("CREATE TABLE IF NOT EXISTS probes (ts INTEGER, version TEXT, path TEXT,"
-                       " ip TEXT, asn TEXT, country TEXT, samples TEXT, geo_candidates TEXT)")
+                       " ip TEXT, asn TEXT, country TEXT, samples TEXT, geo_candidates TEXT, reputation_times TEXT)")
             # 旧版只知道国家是否可比，不能把旧空值还原成某次具体定位分歧。
-            if "geo_candidates" not in {r[1] for r in db.execute("PRAGMA table_info(probes)")}:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(probes)")}
+            if "geo_candidates" not in columns:
                 db.execute("ALTER TABLE probes ADD COLUMN geo_candidates TEXT")
-            db.execute("INSERT INTO probes(ts,version,path,ip,asn,country,samples,geo_candidates) "
-                       "VALUES(?,?,?,?,?,?,?,?)",
-                       (now, report.scoring_version, path_id, report.ipv4, asn, country, json.dumps(_samples(report)), geo))
+            if "reputation_times" not in columns:
+                db.execute("ALTER TABLE probes ADD COLUMN reputation_times TEXT")
+            db.execute("INSERT INTO probes(ts,version,path,ip,asn,country,samples,geo_candidates,reputation_times) "
+                       "VALUES(?,?,?,?,?,?,?,?,?)",
+                       (now, report.scoring_version, path_id, report.ipv4, asn, country, json.dumps(_samples(report)),
+                        geo, json.dumps(_reputation_times(report, now))))
             db.execute("DELETE FROM probes WHERE ts < ? OR ts > ?", (now - _DAYS * 86400, now))
             db.execute("DELETE FROM probes WHERE rowid IN (SELECT rowid FROM probes ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
                        (_MAX_RUNS,))
-            rows = db.execute("SELECT ts, ip, asn, country, samples, geo_candidates FROM probes "
+            rows = db.execute("SELECT ts, ip, asn, country, samples, geo_candidates, reputation_times FROM probes "
                               "WHERE version=? AND path=? ORDER BY ts, rowid", (report.scoring_version, path_id)).fetchall()
             return _summarize(rows, report)
     except (OSError, sqlite3.Error, TypeError, ValueError, IndexError, RuntimeError):

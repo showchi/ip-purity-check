@@ -445,6 +445,12 @@ struct IPSource: Codable, Equatable {
     let source: String
     let ipv4: String
     let country: String
+    var probeRoute: String?
+
+    enum CodingKeys: String, CodingKey {
+        case source, ipv4, country
+        case probeRoute = "probe_route"
+    }
 }
 
 struct CheckMeta: Codable, Equatable {
@@ -476,6 +482,9 @@ struct CheckMeta: Codable, Equatable {
     var networkType: String?
     var sharedConnection: Bool?
     var isTor: Bool?
+    var responseIssue: String?
+    var probeRoute: String?
+    var proxyConnectionFailed: Bool?
 
     enum CodingKeys: String, CodingKey {
         case httpStatus = "http_status"
@@ -502,6 +511,9 @@ struct CheckMeta: Codable, Equatable {
         case networkType = "network_type"
         case sharedConnection = "shared_connection"
         case isTor = "is_tor"
+        case responseIssue = "response_issue"
+        case probeRoute = "probe_route"
+        case proxyConnectionFailed = "proxy_connection_failed"
     }
 
     init(
@@ -527,7 +539,10 @@ struct CheckMeta: Codable, Equatable {
         cached: Bool? = nil,
         observedAt: Int? = nil,
         countryTrusted: Bool? = nil,
-        sourceConflict: Bool? = nil
+        sourceConflict: Bool? = nil,
+        responseIssue: String? = nil,
+        probeRoute: String? = nil,
+        proxyConnectionFailed: Bool? = nil
     ) {
         self.httpStatus = httpStatus
         self.score = score
@@ -552,6 +567,9 @@ struct CheckMeta: Codable, Equatable {
         self.observedAt = observedAt
         self.countryTrusted = countryTrusted
         self.sourceConflict = sourceConflict
+        self.responseIssue = responseIssue
+        self.probeRoute = probeRoute
+        self.proxyConnectionFailed = proxyConnectionFailed
     }
 
     var isEmpty: Bool {
@@ -564,6 +582,7 @@ struct CheckMeta: Codable, Equatable {
             && cached == nil && observedAt == nil && countryTrusted == nil && sourceConflict == nil
             && ipSources == nil && ipTrusted == nil
             && networkType == nil && sharedConnection == nil && isTor == nil
+            && responseIssue == nil && probeRoute == nil && proxyConnectionFailed == nil
     }
 }
 
@@ -683,6 +702,8 @@ struct HistorySnapshot: Codable, Identifiable {
     var proxyBypassDigest: String?
     var proxyAccountDigest: String?
     var geoCandidates: [String]?
+    /// 原始风险库查询时间（Unix 秒）。旧快照缺少此字段时不推算。
+    var reputationObservedAt: [String: Int]?
 
     init(
         id: UUID = UUID(),

@@ -53,24 +53,53 @@ struct MenuBarView: View {
     @ObservedObject var service: CheckerService
     @State private var detailMode: DetailMode = .collapsed
     @State private var showUnscored = false
-    @State private var showSettings = false
-    @State private var showHistory = false
+    private enum Page { case overview, history, settings, verification }
+    private enum Anchor { case top, notes, details }
+    @State private var page: Page = .overview
+    @State private var notesExpanded = false
+    @State private var confirmClear = false
+    @State private var confirmQuit = false
 
     private var l: L10n { service.l10n }
+    @Environment(\.colorScheme) private var colorScheme
     private var isV3: Bool { service.report?.isV3 == true }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if showSettings {
+        VStack(alignment: .leading, spacing: isV3 ? 8 : 10) {
+            switch page {
+            case .verification:
+                pageHeader(l.en ? "Client check" : "客户端实测")
                 ScrollView {
-                    settingsPage
-                        .padding(.trailing, 2)
+                    ClientVerificationView(l: l, busy: !service.canStartVerification) { batch in
+                        guard service.startVerification(batch) else { return false }
+                        page = .overview
+                        return true
+                    }
                 }
-            } else {
-                headerSection
+            case .settings:
+                pageHeader(l.settings)
                 ScrollView {
-                    mainScrollContent
-                        .padding(.trailing, 2)
+                    settingsPage.padding(.trailing, 2)
+                }
+            case .history:
+                pageHeader(l.recentHistoryTitle)
+                ScrollView {
+                    historySection(historySummary).padding(.trailing, 2)
+                }
+            case .overview:
+                headerSection
+                ScrollViewReader { reader in
+                    ScrollView {
+                        mainScrollContent
+                            .padding(.trailing, 2)
+                            .id(Anchor.top)
+                    }
+                    .onChange(of: detailMode) { mode in
+                        scroll(reader, to: mode.isExpanded ? .details : .top)
+                    }
+                    .onChange(of: notesExpanded) { expanded in
+                        if detailMode.isExpanded { scroll(reader, to: expanded ? .notes : .details) }
+                    }
                 }
                 if let report = service.report, !report.isV3, !report.manualLinks.isEmpty {
                     manualLinksRow(report)
@@ -80,21 +109,32 @@ struct MenuBarView: View {
             Divider()
             footerActions
         }
-        .padding(14)
-        .frame(width: isV3 ? 436 : 370, height: isV3 ? 550 : 460, alignment: .top)
+        .padding(.horizontal, 14)
+        .padding(.vertical, isV3 ? 12 : 14)
+        .frame(width: isV3 ? 436 : 370, height: isV3 ? 590 : 460, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
         .background(WindowAppearanceBridge(theme: service.appTheme))
         .onChange(of: detailMode) { _ in
             showUnscored = false
+            if !detailMode.isExpanded { notesExpanded = false }
         }
         .onChange(of: isV3) { _ in
             detailMode = .collapsed
+            notesExpanded = false
+            if page == .verification { page = .overview }
+        }
+    }
+
+    private func scroll(_ reader: ScrollViewProxy, to anchor: Anchor) {
+        // 展开后等 SwiftUI 更新文档高度，避免滚动请求被旧的底部边界截掉。
+        Task { @MainActor in
+            await Task.yield()
+            reader.scrollTo(anchor, anchor: .top)
         }
     }
 
     private var historySummary: HistoryStatistics? {
         guard let report = service.report, report.supportsEgressHistory,
-              showHistory || report.reasonCodes?.contains("WEB_CHALLENGE") == true,
               let latest = service.history.first, latest.ipv4 == report.ipv4,
               latest.scoringVersion == report.scoringVersion else { return nil }
         return HistoryStatistics(service.history, targets: Set(report.targetServices.map(\.id)))
@@ -102,12 +142,16 @@ struct MenuBarView: View {
 
     private var mainScrollContent: some View {
         let stats = historySummary
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: isV3 ? 8 : 10) {
+            if service.isVerifying {
+                banner(text: l.en ? "Running client checks. Showing the previous report." : "客户端实测中，下方仍是上次体检结果。",
+                       color: .blue, icon: "hourglass")
+            }
             if let err = service.errorMessage {
                 banner(text: err, color: .red, icon: "exclamationmark.triangle.fill")
             }
 
-            if let drift = service.driftMessage {
+            if !isV3, let drift = service.driftMessage {
                 banner(text: drift, color: .orange, icon: "arrow.left.arrow.right.circle.fill")
             }
 
@@ -121,8 +165,30 @@ struct MenuBarView: View {
                     }
                     agentStatusGrid(report)
                 }
-                detailsToggleRow(report)
-
+                if !report.isV3 || detailMode.isExpanded {
+                    detailsToggleRow(report)
+                        .id(Anchor.details)
+                }
+                if report.isV3 && detailMode.isExpanded {
+                    let notes = l.readinessNotes(report, history: stats)
+                    if !notes.isEmpty {
+                        DisclosureGroup(l.en ? "Further checks (\(notes.count))" : "进一步排查（\(notes.count)）",
+                                        isExpanded: $notesExpanded) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(notes, id: \.self) { note in
+                                    Label(note, systemImage: "info.circle")
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 4)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        .font(.caption.weight(.medium))
+                        .id(Anchor.notes)
+                    }
+                }
                 if detailMode.isExpanded {
                     checksList(report)
                 }
@@ -142,42 +208,31 @@ struct MenuBarView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 20)
             }
+        }
+    }
 
-            if showHistory && !service.history.isEmpty {
-                historySection(stats)
+    private func pageHeader(_ title: String) -> some View {
+        VStack(spacing: 8) {
+            ZStack {
+                Text(title).font(.headline)
+                HStack {
+                    Button {
+                        if page == .settings { service.discardSettingsDraft() }
+                        page = .overview
+                    } label: {
+                        Label(l.back, systemImage: "chevron.left")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.subheadline.weight(.medium))
+                    Spacer()
+                }
             }
+            Divider()
         }
     }
 
     private var settingsPage: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Button {
-                    service.discardSettingsDraft()
-                    showSettings = false
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "chevron.left")
-                            .font(.caption.bold())
-                        Text(l.back)
-                            .font(.subheadline.weight(.medium))
-                    }
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.primary)
-
-                Spacer()
-
-                Text(l.settings)
-                    .font(.headline)
-
-                Spacer()
-
-                Color.clear.frame(width: 44, height: 1)
-            }
-
-            Divider()
-
             if let err = service.errorMessage {
                 banner(text: err, color: .red, icon: "exclamationmark.triangle.fill")
             }
@@ -288,56 +343,65 @@ struct MenuBarView: View {
 
     private var headerSection: some View {
         HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(l.appTitle)
-                        .font(.headline)
+            if let report = service.report, report.isV3 {
+                let verdict = l.readinessLabel(report.verdict)
+                let warning = l.headerWarningSummary(report)
+                Image(systemName: service.menuBarSymbol)
+                    .font(.headline)
+                    .foregroundStyle(service.statusColor)
+                    .accessibilityLabel(verdict)
+                Text(l.appTitle).font(.headline).fixedSize()
+                if let risk = report.risk, ["high", "critical"].contains(risk.level) {
+                    let detail = warning.map { "\($0.detail)\n" } ?? ""
+                    Text(l.riskLabel(risk))
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.red)
                         .lineLimit(1)
-                    if let report = service.report {
-                        let badgeHelp: String = {
-                            guard report.isV3 else { return "" }
-                            if let cov = report.coverage {
-                                let covText = l.en ? "Coverage \(cov.corePassed)/\(cov.coreTotal)" : "证据覆盖 \(cov.corePassed)/\(cov.coreTotal)"
-                                return "\(covText) · \(l.probeScope)"
+                        .help(verdict + " · " + detail + coverageHelp(report))
+                } else if let warning {
+                    Text("\(verdict) · \(warning.short)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help("\(verdict)\(l.en ? ": " : "：")\(warning.detail)\n\(coverageHelp(report))")
+                } else {
+                    Text(verdict)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(coverageHelp(report))
+                }
+                Spacer(minLength: 3)
+                if let updated = service.lastUpdated {
+                    Text("\(l.updatedPrefix) \(updated, style: .time)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .help("\(l.elapsedLabel) \(report.elapsedMs)\(l.elapsedUnit)")
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(l.appTitle).font(.headline).lineLimit(1)
+                        if let report = service.report {
+                            badge(l.verdictLabel(report.verdict), color: service.statusColor)
+                            if let tier = report.speedTier {
+                                badge(l.speedTierLabel(tier), color: speedTierColor(tier))
                             }
-                            return l.probeScope
-                        }()
-                        Text(report.isV3 ? l.readinessLabel(report.verdict) : l.verdictLabel(report.verdict))
-                            .font(.caption2.bold())
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(service.statusColor.opacity(0.18))
-                            .foregroundStyle(service.statusColor)
-                            .clipShape(Capsule())
-                            .help(badgeHelp)
-                        if let tier = report.speedTier {
-                            let tierColor = speedTierColor(tier)
-                            Text(l.speedTierLabel(tier))
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(tierColor.opacity(0.15))
-                                .foregroundStyle(tierColor)
-                                .clipShape(Capsule())
                         }
                     }
+                    if let updated = service.lastUpdated {
+                        Text("\(l.updatedPrefix) \(updated, style: .time) · \(l.elapsedLabel) \(service.report?.elapsedMs ?? 0)\(l.elapsedUnit)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(l.subtitleDefault)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                if let updated = service.lastUpdated {
-                    Text("\(l.updatedPrefix) \(updated, style: .time) · \(l.elapsedLabel) \(service.report?.elapsedMs ?? 0)\(l.elapsedUnit)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(l.subtitleDefault)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Spacer()
             }
-
-            Spacer()
 
             if let report = service.report, !report.isV3 {
                 Text(report.score.map(String.init) ?? "—")
@@ -365,93 +429,104 @@ struct MenuBarView: View {
         }
     }
 
-    private func summaryCard(_ report: PurityReport) -> some View {
-        let netType = report.isV3
-            ? l.networkTypePresentation(report)
-            : L10n.NetworkTypePresentation(label: l.ipTypeLabel(report.ipType), tooltip: l.ipTypeLabel(report.ipType), isConflict: false)
-        let route = report.isV3 ? l.proxyRoutePresentation(report) : nil
-        let egressHint = report.isV3 ? l.egressStatusHint(report) : nil
-        let ipv6Mismatch = report.reasonCodes?.contains("IPV6_COUNTRY_MISMATCH") == true
-        let showIPv6Inline = report.isV3 && (ipv6Mismatch || (report.coverage?.ipv6Verified == true && !report.ipv6.isEmpty))
+    private func coverageHelp(_ report: PurityReport) -> String {
+        guard let cov = report.coverage else { return l.clientScope(report) }
+        let count = "\(cov.corePassed)/\(cov.coreTotal)"
+        return (l.en ? "Evidence \(count)" : "证据覆盖 \(count)") + " · " + l.clientScope(report)
+    }
 
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(report.ipv4.isEmpty ? l.noIPv4 : report.ipv4)
-                    .font(.system(.subheadline, design: .monospaced).bold())
-                if !report.ipv4.isEmpty {
-                    Button {
-                        service.copyIP(report.ipv4)
-                    } label: {
-                        Image(systemName: service.copiedIP ? "checkmark" : "doc.on.doc")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(service.copiedIP ? .green : .secondary)
-                    .help(l.copyIPHelp)
-                }
-                Spacer(minLength: 4)
-                Text(netType.label)
-                    .font(.caption2.weight(netType.isConflict ? .medium : .regular))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(netType.isConflict ? Color.orange : Color.primary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background((netType.isConflict ? Color.orange : Color.primary).opacity(netType.isConflict ? 0.14 : 0.08))
-                    .clipShape(Capsule())
-                    .help(netType.tooltip)
-            }
-            HStack(spacing: 6) {
-                Label(report.locationSummary.isEmpty ? l.unknownRegion : report.locationSummary, systemImage: "globe")
-                    .lineLimit(1)
-                if !report.providerSummary.isEmpty {
-                    Text("·")
-                    Text(report.providerSummary).lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                if showIPv6Inline {
-                    Text(l.ipv6Label(report))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(ipv6Mismatch ? Color.orange : Color.secondary)
-                }
-                if let route {
-                    NonGreedyMaxWidthLayout(maxWidth: 165) {
-                        Text(route.label)
-                            .font(.caption2.weight(.medium))
+    @ViewBuilder
+    private func summaryCard(_ report: PurityReport) -> some View {
+        let location = report.locationSummary.isEmpty ? l.unknownRegion : report.locationSummary
+        if report.isV3 {
+            let route = l.proxyRoutePresentation(report, manual: service.usedManualProxy)
+            let routeColor: Color = route.isWarning ? .orange : (colorScheme == .dark ? .cyan : .accentColor)
+            let mismatch = report.reasonCodes?.contains("IPV6_COUNTRY_MISMATCH") == true
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Text(location)
+                        .font(.system(size: 16, weight: .semibold))
+                        .lineLimit(1)
+                        .help(location)
+                    address(report)
+                    Spacer(minLength: 0)
+                    NonGreedyMaxWidthLayout(maxWidth: 155) {
+                        Label(route.label, systemImage: "network")
+                            .font(.subheadline.weight(.medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .foregroundStyle(route.isWarning ? Color.orange : Color.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background((route.isWarning ? Color.orange : Color.primary).opacity(route.isWarning ? 0.13 : 0.07))
-                            .clipShape(Capsule())
+                            .foregroundStyle(routeColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(routeColor.opacity(0.10), in: Capsule())
                             .help(route.tooltip)
                     }
+                    .layoutPriority(1)
+                }
+                HStack(spacing: 6) {
+                    Text(report.providerSummary).lineLimit(1).help(report.providerSummary)
+                    Spacer(minLength: 0)
+                    Text(l.ipv6Label(report))
+                        .fixedSize()
+                        .foregroundStyle(mismatch ? Color.orange : Color.secondary)
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                if let hint = l.egressStatusHint(report) {
+                    Label(hint.label, systemImage: "exclamationmark.circle")
+                        .font(.subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(hint.tooltip)
+                }
+                if let drift = service.driftMessage {
+                    Label(drift, systemImage: "arrow.left.arrow.right.circle")
+                        .font(.subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            if let egressHint {
-                HStack(spacing: 5) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    Text(egressHint.label)
-                        .font(.caption2)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+        } else {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    address(report)
+                    Spacer()
+                    badge(l.ipTypeLabel(report.ipType), color: .secondary)
                 }
-                .help(egressHint.tooltip)
+                HStack(spacing: 6) {
+                    Label(location, systemImage: "globe").lineLimit(1)
+                    if !report.providerSummary.isEmpty {
+                        Text("·")
+                        Text(report.providerSummary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func address(_ report: PurityReport) -> some View {
+        HStack(spacing: 5) {
+            Text(report.ipv4.isEmpty ? l.noIPv4 : report.ipv4)
+                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                .lineLimit(1)
+            if !report.ipv4.isEmpty {
+                Button {
+                    service.copyIP(report.ipv4)
+                } label: {
+                    Image(systemName: service.copiedIP ? "checkmark" : "doc.on.doc")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(service.copiedIP ? .green : .secondary)
+                .accessibilityLabel(l.copyIPHelp)
+                .help(l.copyIPHelp)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.primary.opacity(0.10), lineWidth: 0.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .fixedSize()
     }
 
     private func dimensionsRow(_ dims: [String: DimensionScore], scoringVersion: String?) -> some View {
@@ -844,6 +919,12 @@ struct MenuBarView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if report.isV3, let route = l.probeRoute(item) {
+                        Text(route + (l.en ? " · Service egress unverified" : " · 服务实际出口未确认"))
+                            .font(.caption2)
+                            .foregroundStyle(item.mayBypassProxy || item.proxyFailureConfirmed ? Color.orange : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if report.isV3, item.meta?.cached == true {
                         HStack(spacing: 3) {
                             Text(l.en ? "Cached" : "缓存结果")
@@ -882,25 +963,19 @@ struct MenuBarView: View {
     }
 
     private func historySection(_ stats: HistoryStatistics?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Divider()
-            HStack {
-                Text(l.recentHistoryTitle)
-                    .font(.caption.bold())
+        VStack(alignment: .leading, spacing: 10) {
+            if service.history.isEmpty {
+                Label(l.en ? "No local history yet" : "暂无本机检测记录", systemImage: "clock")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
-                Spacer()
-                Button(l.clear) {
-                    service.clearHistory()
-                }
-                .buttonStyle(.plain)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            }
-            if let report = service.report, report.supportsEgressHistory {
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
+            } else if let report = service.report, report.supportsEgressHistory {
                 if let stats {
                     HistoryStatisticsView(stats: stats, l: l)
-                    DisclosureGroup(l.en ? "Recent runs" : "最近检测记录") { historyRows }
-                        .font(.caption2)
+                    Text(l.en ? "Recent runs" : "最近检测记录")
+                        .font(.caption.bold())
+                    historyRows
                 } else {
                     Text(l.en ? "No comparable egress history." : "当前出口或代理路径未经确认，暂无可比统计。")
                         .font(.caption2).foregroundStyle(.secondary)
@@ -917,10 +992,10 @@ struct MenuBarView: View {
             ForEach(service.history.prefix(20)) { snap in
                 HStack(spacing: 6) {
                     Text(snap.timestamp, format: .dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
-                        .font(.caption2.monospacedDigit())
+                        .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Text(snap.ipv4.isEmpty ? l.noIPv4 : snap.ipv4)
-                        .font(.caption2.monospaced())
+                        .font(.subheadline.monospaced())
                     Spacer()
                     let location = snap.geoCandidates?.joined(separator: " / ") ?? (snap.locationVerified == false ? "?" : snap.country)
                     Text([snap.asn, location]
@@ -936,45 +1011,94 @@ struct MenuBarView: View {
     }
 
     private var footerActions: some View {
-        HStack {
-            if showSettings {
+        HStack(spacing: isV3 ? 11 : 15) {
+            switch page {
+            case .verification:
+                Text(l.en ? "Manual only" : "仅手动执行").font(.caption).foregroundStyle(.secondary)
+            case .settings:
                 Button(l.saveAndCheck) {
                     if service.saveCredentials() {
-                        showSettings = false
+                        page = .overview
                         service.requestCheckAfterSave()
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-            } else {
-                Button(showHistory ? l.hideHistory : l.showHistory(service.history.count)) {
-                    showHistory.toggle()
+                .disabled(service.isVerifying)
+                if service.isVerifying {
+                    Text(l.en ? "Save after the client check" : "请等客户端实测结束后再保存").font(.caption)
+                }
+            case .history:
+                Button(l.en ? "Clear history" : "清空记录") { confirmClear = true }
+                    .buttonStyle(.plain)
+                    .disabled(service.history.isEmpty)
+                    .confirmationDialog(l.en ? "Clear all local history?" : "清空全部本机检测记录？",
+                                        isPresented: $confirmClear, titleVisibility: .visible) {
+                        Button(l.clear, role: .destructive) { service.clearHistory() }
+                        Button(l.en ? "Cancel" : "取消", role: .cancel) {}
+                    }
+            case .overview:
+                if isV3 {
+                    Button {
+                        detailMode = detailMode.togglingDetailsRow()
+                    } label: {
+                        if detailMode.isExpanded {
+                            Label(l.en ? "Overview" : "返回概览", systemImage: "arrow.up")
+                        } else {
+                            Label(l.en ? "Details" : "检测详情", systemImage: "list.bullet.rectangle")
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.subheadline.weight(.medium))
+                    Button(l.en ? "Test clients" : "客户端实测") {
+                        detailMode = .collapsed
+                        page = .verification
+                    }
+                    .buttonStyle(.plain)
+                    .font(.subheadline)
+                    .disabled(!service.canStartVerification)
+                    .help(l.en ? "Choose clients and review possible charges" : "选择客户端并查看费用提示")
+                }
+                Button {
+                    detailMode = .collapsed
+                    page = .history
+                } label: {
+                    Label(l.showHistory(service.history.count), systemImage: "clock.arrow.circlepath")
                 }
                 .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.subheadline)
 
-                Button(l.settings) {
+                Spacer(minLength: 0)
+                Button {
                     service.discardSettingsDraft()
-                    showSettings = true
+                    detailMode = .collapsed
+                    page = .settings
+                } label: {
+                    Label(l.settings, systemImage: "gearshape")
                 }
                 .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.subheadline)
             }
 
-            Spacer()
+            if page != .overview { Spacer() }
 
             Text(AppVersion.current)
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.tertiary)
 
             Button(l.quit) {
-                NSApplication.shared.terminate(nil)
+                if service.isVerifying { confirmQuit = true }
+                else { NSApplication.shared.terminate(nil) }
             }
             .buttonStyle(.plain)
             .font(.caption)
             .foregroundStyle(.secondary)
+            .confirmationDialog(l.en ? "Client requests may continue and incur charges after quitting."
+                                      : "退出后客户端仍可能继续运行并计费。",
+                                isPresented: $confirmQuit, titleVisibility: .visible) {
+                Button(l.quit, role: .destructive) { NSApplication.shared.terminate(nil) }
+                Button(l.en ? "Cancel" : "取消", role: .cancel) {}
+            }
         }
     }
 

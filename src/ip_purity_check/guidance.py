@@ -15,19 +15,27 @@ WEB_ENTRY_NAMES = {
 
 
 def web_challenge_advice(report: ReadinessReport) -> str:
-    """只给本次遇到质询的目标渠道加上同客户端的连续次数。"""
+    """连续次数与近期频率分开陈述，仅匹配本次有效的同端点、同客户端。"""
     selected = target_endpoint_ids(s.id for s in report.services if s.target)
-    streaks = {(r["endpoint"], r["client"]): r.get("challenge_streak", 0)
-               for r in (report.history or {}).get("endpoints", [])}
+    rows = {(r["endpoint"], r["client"]): r for r in (report.history or {}).get("endpoints", [])}
     observations = []
     follow_up = "请用日常浏览器复核"
     for check in report.checks:
-        if (check.id not in selected or check.id not in WEB_ENTRY_NAMES or not has_endpoint_evidence(check)
-                or check.effective_reason_code != "WEB_CHALLENGE"):
+        if check.id not in selected or check.id not in WEB_ENTRY_NAMES or not has_endpoint_evidence(check):
             continue
         name = WEB_ENTRY_NAMES[check.id]
         mode = check.client_mode if check.client_mode in PROBE_CLIENTS else ""
-        count = streaks.get((check.id, mode), 0)
+        row = rows.get((check.id, mode), {})
+        count = row.get("challenge_streak", 0)
+        recent = row.get("recent", {})
+        challenges, responses = recent.get("challenges", 0), recent.get("responses", 0)
+        if check.effective_reason_code != "WEB_CHALLENGE":
+            if (responses >= 5 and challenges * 2 >= responses and mode
+                    and (check.status == "pass" or check.effective_reason_code in ("WEB_OK", "SLOW_RESPONSE"))):
+                observations.append(f"{name}（{mode}）本次未触发质询，近 7 天最近 {responses} 次响应中"
+                                    f"质询 {challenges}/{responses}")
+                follow_up = "请优先确认日常浏览器是否也反复要求验证"
+            continue
         if count > 1 and mode:
             observations.append(f"{name} 连续 {count} 次 {mode} 探测触发质询")
             follow_up = "请优先确认日常浏览器是否也反复要求验证"

@@ -366,6 +366,18 @@ class TestAnswers(unittest.TestCase):
         self.assertIn("Scamalytics 0/100（very high）", top)
         self.assertIn("IPQS 0/100（recent_abuse）", top)
 
+    def test_speed_summary_explicitly_scopes_a_single_result(self):
+        data = asdict(history_sample(3, challenge=False))
+        for c in data["checks"]:
+            if c["id"] in ("claude_api", "google_gemini_api", "antigravity_api"):
+                c.update(status="fail", layer="L1", reason_code="CONNECT_REFUSED",
+                         meta={"error": "CONNECT_REFUSED"})
+        text = cli.format_report(cli.recompute_report_from_dict(data), False)
+        line = next(row for row in text.splitlines() if "③ 网络速度" in row)
+        self.assertIn("仅 Codex", line)
+        self.assertIn("1/4", line)
+        self.assertNotIn("流畅", line)
+
     def test_report_answers_all_three_questions_before_details(self):
         report = observe(partial=True)
         text = cli.format_report(report, False)

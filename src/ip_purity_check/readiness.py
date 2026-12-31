@@ -24,6 +24,7 @@ from .models import (
     has_endpoint_evidence,
     is_scorable_check,
     service_auxiliary_endpoints,
+    target_endpoint_ids,
 )
 from .policy import assess_services
 from .regions import region_policy
@@ -197,6 +198,9 @@ def _assess_services(
     trusted: bool, candidates: List[str],
 ) -> List[ServiceReadiness]:
     results = []
+    egress = checks.get("egress_ip")
+    sources = (egress.meta or {}).get("ip_sources", []) if is_scorable_check(egress) else []
+    lookup_bypass = any(row.get("probe_route") in ("system_bypass", "no_proxy") for row in sources)
     for base in assess_services(checks, targets):
         api_id = SERVICE_ENDPOINTS_MAP[base.id]["primary_api"]
         api = checks.get(api_id)
@@ -206,7 +210,13 @@ def _assess_services(
             eid == "claude_web" and has_endpoint_evidence(checks.get("claude_web_safari"))
         ) for eid, _ in service_auxiliary_endpoints(base.id)]
         evidence = "full" if observed and all(aux) else "partial" if observed or any(aux) else "none"
-        policy = region_policy(base.id, country, trusted=trusted, candidates=candidates)
+        # IP 查询出口未必适用于配置了例外规则的服务。共享登录入口同样影响相关产品。
+        routes_differ = lookup_bypass or any(
+            c and is_scorable_check(c) and c.status != "skip"
+            and (c.meta or {}).get("probe_route") in ("system_bypass", "no_proxy")
+            for c in (checks.get(eid) for eid in target_endpoint_ids([base.id]))
+        )
+        policy = region_policy(base.id, country, trusted=trusted and not routes_differ, candidates=candidates)
         speed = assess_speed(api)
         item = ServiceReadiness(**vars(base), api_status=status, region_policy=policy,
                                 probe_scope="gateway" if api_id in GATEWAY_IDS else "api",
@@ -226,6 +236,8 @@ def _assess_services(
         slow = (speed.score is not None and speed.score < 60) or "sluggish" in (speed.cold_tier, speed.warm_tier)
         if slow and "SLOW_RESPONSE" not in item.reason_codes:
             item.reason_codes.append("SLOW_RESPONSE")
+        if routes_differ:
+            item.reason_codes.append("PROXY_ROUTE_EXCEPTION")
         if policy.status != "supported":
             item.reason_codes.append("REGION_UNSUPPORTED" if policy.status == "unsupported" else "REGION_UNKNOWN")
         if status == "fail":
@@ -261,6 +273,9 @@ def _normalize_endpoint(c: CheckResult) -> CheckResult:
         status = "unknown" if c.id in TARGET_PRIMARY_API_IDS else "warn"
         return corrected(status, "PROBE_ERROR", "detector", "缺少有效的 HTTP 探测证据")
 
+    if meta.get("response_issue"):
+        return corrected("unknown" if c.id in TARGET_PRIMARY_API_IDS else "warn",
+                         "PROBE_ERROR", "detector", "响应异常，待确认")
     if meta.get("invalid_response") or (
         c.layer == "detector" and c.reason_code == "PROBE_ERROR" and not meta.get("incomplete_response")
     ):
@@ -403,6 +418,7 @@ def assess_report(report: ReadinessReport, targets: Tuple[str, ...]) -> Readines
 def _warning_summary(report: ReadinessReport, selected: List[ServiceReadiness]) -> str:
     """先说明本次告警缘由，避免使用者把网络通过误读为账号建议。"""
     labels = {
+        "PROXY_ROUTE_EXCEPTION": "代理分流待核实",
         "REGION_UNSUPPORTED": "地区支持受限", "REGION_UNKNOWN": "地区待核实",
         "WEB_CHALLENGE": "Web 质询", "WEB_ACCESS_DENIED": "网页受阻",
         "API_ACCESS_DENIED": "辅助接口受阻", "API_CHALLENGE": "辅助接口质询",
@@ -415,7 +431,8 @@ def _warning_summary(report: ReadinessReport, selected: List[ServiceReadiness]) 
         "CONTEXT_UNAVAILABLE": "Spur 未取得观测",
         "IPV6_COUNTRY_MISMATCH": "IPv6 地区不一致", "PROBE_ERROR": "探测异常",
     }
-    issues = [message for code, message in labels.items() if code in report.reason_codes]
+    issues = [message for code, message in labels.items() if code in report.reason_codes
+              and not (code == "REGION_UNKNOWN" and "PROXY_ROUTE_EXCEPTION" in report.reason_codes)]
     if any(s.evidence_level != "full" for s in selected):
         issues.append("渠道证据不足")
     if report.risk.level in ("elevated", "high", "critical"):
@@ -451,10 +468,16 @@ def recommendations(report: ReadinessReport) -> List[str]:
     has_egress_mismatch = "IP_SOURCE_MISMATCH" in codes or "IPV6_COUNTRY_MISMATCH" in codes
     if has_egress_mismatch:
         items.append("出口观测不一致，请检查 IPv4、IPv6 和目标服务的实际分流。")
+    endpoint_ids = target_endpoint_ids(s.id for s in selected)
+    probes = [c for c in report.checks if c.id in endpoint_ids and is_scorable_check(c) and c.status != "skip"]
+    if any(c.reason_code == "CONNECT_REFUSED" and (c.meta or {}).get("proxy_connection_failed") for c in probes):
+        items.append("代理端口连接失败，请检查代理软件是否正在运行及端口配置。")
+    elif "CONNECT_REFUSED" in codes and report.proxy_used not in ("", "none"):
+        items.append("拒绝连接的位置尚未确认，请检查对应端点、代理及绕过规则。")
+    if "PROXY_ROUTE_EXCEPTION" in codes:
+        items.append("IP 查询或服务探测命中代理例外，请核实二者实际出口是否相同。")
     if report.proxy_source == SYSTEM_MACOS_SOURCE:
-        if "CONNECT_REFUSED" in codes:
-            items.append("当前经 macOS 系统代理探测但代理端口拒绝连接，请检查代理软件是否正在运行，或改用 --direct 直连探测。")
-        note = "本次经 macOS 系统代理探测。终端未设置代理环境变量，若未开启 TUN，部分本机 CLI 或 SDK 可能仍走默认网络。"
+        note = "本次选用 macOS 系统代理。终端未设置代理环境变量，若未开启 TUN，部分本机 CLI 或 SDK 可能仍走默认网络。"
         if any(s.id in report.client_checks for s in selected):
             note += "本轮 --verify 已临时注入该系统代理，不代表当前终端已持久化代理变量。"
         items.append(note)

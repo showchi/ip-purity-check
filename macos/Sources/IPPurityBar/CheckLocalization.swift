@@ -60,6 +60,9 @@ enum CheckLocalization {
     // MARK: - Check Name
 
     static func localizedName(for item: CheckItem, l10n: L10n) -> String {
+        if item.checkId == "claude_web_safari", item.clientMode == "webkit" {
+            return l10n.en ? "Claude Web (temporary WebKit)" : "Claude 网页（临时 WebKit）"
+        }
         guard l10n.en else { return item.name }
         if let cid = item.checkId, let mapped = englishCheckNames[cid] {
             return mapped
@@ -78,7 +81,16 @@ enum CheckLocalization {
     static func localizedSummary(for item: CheckItem, in report: PurityReport, l10n: L10n) -> String {
         let cid = item.checkId ?? legacyNameToId[item.name] ?? ""
         if report.isV3 {
+            if let issue = l10n.responseIssue(item) {
+                let code = item.meta?.httpStatus.map { "HTTP \($0) · " } ?? ""
+                return code + issue + (l10n.en ? " · Excluded from timing" : " · 未计入测速")
+            }
             if cid == "ip_type" { return l10n.ipTypeSignal(report.ipType) }
+            if cid == "claude_web_safari" {
+                if l10n.en { return localizeSafariSummary(item).replacingOccurrences(of: "Safari", with: "WebKit") }
+                if item.summary.isEmpty { return l10n.channelLabel("WebKit", status: item.status, item: item) }
+                return item.summary.replacingOccurrences(of: "Safari 内核", with: "WebKit")
+            }
             if cid == "ipv6_leak", resolveIPv6State(item, report: report) == "no_ipv6" {
                 return l10n.ipv6Label(report)
             }

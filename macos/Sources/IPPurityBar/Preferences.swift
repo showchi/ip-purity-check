@@ -136,9 +136,8 @@ struct L10n {
     var recentHistoryTitle: String { en ? "Recent History (30 days)" : "最近记录（保留 30 天）" }
     var clear: String { en ? "Clear" : "清空" }
     var showHistory: (Int) -> String {
-        { n in self.en ? "History(\(n))" : "记录(\(n))" }
+        { n in self.en ? "History (\(n))" : "记录 (\(n))" }
     }
-    var hideHistory: String { en ? "Hide History" : "隐藏记录" }
     var settings: String { en ? "Settings" : "设置" }
     var back: String { en ? "Back" : "返回" }
     var quit: String { en ? "Quit" : "退出" }
@@ -146,7 +145,7 @@ struct L10n {
     var languageLabel: String { en ? "Language" : "语言" }
     var appearanceLabel: String { en ? "Appearance" : "外观" }
     var refreshIntervalLabel: String { en ? "Auto Refresh" : "定时刷新" }
-    var proxyTitle: String { en ? "Proxy URL (leave empty for system/TUN/env)" : "代理地址（留空则自动读系统/TUN/环境变量）" }
+    var proxyTitle: String { en ? "Manual proxy (blank uses environment, macOS, then default / TUN)" : "手动代理（留空依次使用环境变量、系统代理、默认网络 / TUN）" }
     var repoTitle: String { en ? "CLI Repo Directory (optional, runs repo & .env)" : "CLI 仓库目录（可选，优先运行源码并读取 .env）" }
     var abuseTitle: String { en ? "AbuseIPDB API Key (optional, Keychain)" : "AbuseIPDB API Key（可选，存系统钥匙串）" }
     var scamURLTitle: String { en ? "Scamalytics API URL (optional, https://)" : "Scamalytics API URL（可选，仅支持 https://）" }
