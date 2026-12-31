@@ -185,7 +185,7 @@ struct ReadinessView: View {
                     if let scope = group.scope {
                         Text(scope).foregroundStyle(.secondary).fixedSize()
                     } else if let tier = group.displayTier {
-                        Text(l.speedTierLabel(tier))
+                        Text((l.en ? "Reused " : "复用") + l.speedTierLabel(tier))
                             .fontWeight(.semibold)
                             .foregroundStyle(tier == .sluggish ? failure : tier == .slow ? warning : positive)
                             .fixedSize()
@@ -194,8 +194,8 @@ struct ReadinessView: View {
                         .monospacedDigit()
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .help(group.detail + (l.en ? "\nOverall tier requires both timings for every service. Model speed untested."
-                                           : "\n全部服务两种计时均有效时显示最慢档位，未测模型生成速度。"))
+                .help(group.detail + (l.en ? "\nOverall tier reflects reused connections when all services have valid reuse timings; single slow cold connections stay highlighted above. Model speed untested."
+                                           : "\n全部服务复用计时有效时按复用最慢档位概括，单次新建连接偏慢见上表，未测模型生成速度。"))
             }
         }
         .font(.subheadline)
@@ -235,8 +235,9 @@ struct ReadinessView: View {
                 }
             }
             if hasChallenge && !account.includesBrowserCheck {
-                Text(l.en ? "Verify in your usual browser." : "请在日常浏览器确认是否也要求验证。")
-                    .font(.subheadline)
+                Text(l.en ? "Check in your usual browser." : "请用日常浏览器复核。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .padding(.leading, 20)
             }
         }
@@ -291,7 +292,7 @@ struct ReadinessView: View {
             reputationFact(l.en ? "Records" : "信誉记录", card.records)
                 .help(history.map(l.reputationHistory) ?? card.tooltip)
             reputationFact(l.en ? "Network" : "网络属性", card.network)
-            reputationFact(l.en ? "Stability" : "出口稳定性", l.stabilitySummary(history))
+            reputationFact(l.en ? "Stability" : "出口稳定性", l.stabilitySummary(history, report: report))
                 .help(l.en ? "Requires at least 20 observations of the same IP and ASN over 24 hours or more on the same configuration."
                            : "按同一配置比较 IP 和 ASN，至少 20 次可比观测且跨度满 24 小时才判断稳定性。")
             Divider()
@@ -301,10 +302,6 @@ struct ReadinessView: View {
                     .foregroundStyle(account.isFailure ? failure : Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text(l.en ? "Account verification frequency and restrictions remain unknown."
-                      : "探测无法预测账号验证频率和封控风险。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .font(.system(size: 12))
         .padding(.horizontal, 11)

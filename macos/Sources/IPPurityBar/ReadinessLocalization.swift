@@ -724,22 +724,58 @@ extension L10n {
     struct EgressHintPresentation: Equatable {
         let label: String
         let tooltip: String
+        var isConflict: Bool = false
     }
 
-    /// 解释出口或地区为何标记为「待核实 / 分歧 / 冲突」，避免首屏只显示待核却无原因。
+    func ipSourceEvidenceLine(_ source: IPSource) -> String {
+        let country = source.country.isEmpty ? "" : " (\(source.country))"
+        var line = "\(source.source) \(source.ipv4)\(country)"
+        if let route = source.probeRoute {
+            let fakeCheck = CheckItem(checkId: nil, name: "", status: "pass", summary: "", details: "",
+                                      meta: CheckMeta(probeRoute: route))
+            if let routeLabel = probeRoute(fakeCheck) {
+                line += " · \(routeLabel)"
+            }
+        }
+        return line
+    }
+
+    /// 解释出口或地区为何标记为「待核实 / 分歧 / 冲突」，冲突时直接亮出分歧来源与 IP，避免排障埋在多层之下。
     func egressStatusHint(_ report: PurityReport) -> EgressHintPresentation? {
         let reasons = Set(report.reasonCodes ?? [])
         let egress = report.primaryChecks.first { $0.checkId == "egress_ip" && $0.layer == "egress" }
         let state = egress?.meta?.egressState ?? ""
-        let exceptions = (egress?.meta?.ipSources ?? []).filter {
+        let allSources = egress?.meta?.ipSources ?? []
+        let exceptions = allSources.filter {
             $0.probeRoute == "system_bypass" || $0.probeRoute == "no_proxy"
         }
 
+        func formatSource(_ source: IPSource, includeIP: Bool) -> String {
+            let country = source.country.isEmpty ? "" : (includeIP ? " (\(source.country))" : " \(source.country)")
+            return includeIP ? "\(source.source) \(source.ipv4)\(country)" : "\(source.source)\(country)"
+        }
+
+        func sourceEvidenceLines(_ sources: [IPSource]) -> String {
+            sources.map(ipSourceEvidenceLine).joined(separator: "\n")
+        }
+
         if reasons.contains("IP_SOURCE_MISMATCH") || state == "address_conflict" || state == "conflict" {
-            return EgressHintPresentation(
-                label: en ? "IP sources disagree on egress IPv4" : "多源返回不同 IPv4，出口冲突",
-                tooltip: en ? "IP lookup sources returned conflicting IPv4 addresses. Check split routing."
+            var seenIPs: Set<String> = []
+            let distinct = allSources.filter { !$0.ipv4.isEmpty && seenIPs.insert($0.ipv4).inserted }
+            let label: String
+            if distinct.count >= 2 {
+                let pair = distinct.prefix(3).map { formatSource($0, includeIP: true) }.joined(separator: " ≠ ")
+                label = en ? "Egress conflict · \(pair)" : "出口冲突 · \(pair)"
+            } else {
+                label = en ? "IP sources disagree on egress IPv4" : "多源返回不同 IPv4，出口冲突"
+            }
+            let detail = en ? "IP lookup sources returned conflicting IPv4 addresses. Check split routing."
                             : "多个 IP 查询源返回了不同的 IPv4 地址，请检查分流设置。"
+            let evidence = sourceEvidenceLines(allSources)
+            return EgressHintPresentation(
+                label: label,
+                tooltip: evidence.isEmpty ? detail : "\(evidence)\n\(detail)",
+                isConflict: true
             )
         }
         if !exceptions.isEmpty {
@@ -749,20 +785,34 @@ extension L10n {
                                : (en ? "IP lookup may bypass the proxy" : "IP 查询可能因 NO_PROXY 绕过代理")
             return .init(label: label + (en ? " · Verify service egress" : " · 服务出口待核"),
                          tooltip: names + (en ? " · This region may not apply to service requests."
-                                              : " · 查询到的地区可能不适用于服务请求。"))
+                                              : " · 查询到的地区可能不适用于服务请求。"),
+                         isConflict: true)
         }
         if reasons.contains("GEO_DISAGREEMENT") || state == "geo_disagreement" {
-            return EgressHintPresentation(
-                label: en ? "Sources disagree on country" : "多源地区标注不一致，仅作参考",
-                tooltip: en ? "Lookup sources report different countries for the same IPv4."
+            var seenCountries: Set<String> = []
+            let sameIP = allSources.filter { $0.ipv4 == report.ipv4 && !$0.country.isEmpty }
+            let distinct = sameIP.filter { seenCountries.insert($0.country).inserted }
+            let label: String
+            if distinct.count >= 2 {
+                let pair = distinct.prefix(3).map { formatSource($0, includeIP: false) }.joined(separator: " ≠ ")
+                label = en ? "Country mismatch · \(pair)" : "地区标注分歧 · \(pair)"
+            } else {
+                label = en ? "Sources disagree on country" : "多源地区标注不一致，仅作参考"
+            }
+            let detail = en ? "Lookup sources report different countries for the same IPv4."
                             : "不同查询源对同一 IPv4 的地区标注存在分歧，请结合实际服务路径核实。"
+            let evidence = sourceEvidenceLines(sameIP)
+            return EgressHintPresentation(
+                label: label,
+                tooltip: evidence.isEmpty ? detail : "\(evidence)\n\(detail)"
             )
         }
         if egress?.meta?.sourceConflict == true {
             return EgressHintPresentation(
                 label: en ? "IP sources disagree on egress IPv4" : "多源返回不同 IPv4，出口冲突",
                 tooltip: en ? "IP lookup sources reported conflicting egress data. Check split routing."
-                            : "IP 查询源返回了冲突的出口数据，请检查分流设置。"
+                            : "IP 查询源返回了冲突的出口数据，请检查分流设置。",
+                isConflict: true
             )
         }
 

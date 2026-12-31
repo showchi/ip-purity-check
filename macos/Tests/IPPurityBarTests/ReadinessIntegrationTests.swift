@@ -106,7 +106,7 @@ final class ReadinessIntegrationTests: XCTestCase {
             XCTAssertEqual(route.label, saved.isEmpty ? "环境代理 :7890" : "手动代理 :7890")
             XCTAssertFalse(route.tooltip.contains("9999"))
             XCTAssertEqual(service.history.first?.proxyMode, "env (ALL_PROXY)")
-            XCTAssertEqual(service.menuBarTitle, service.l10n.connectionSummary(report))
+            XCTAssertEqual(service.menuBarTitle, service.l10n.menuBarStatusText(report))
             await service.runChecks(using: { _ in throw CancellationError() }, persist: { _ in XCTFail() })
             XCTAssertFalse(service.usedManualProxy)
         }
@@ -132,13 +132,13 @@ final class ReadinessIntegrationTests: XCTestCase {
         XCTAssertEqual(smooth.tier, .smooth)
         XCTAssertEqual(smooth.displayTier, .smooth)
         XCTAssertNil(smooth.scope)
-        XCTAssertEqual(smooth.summary, "首字节 · 新建 746–866ms · 复用 243–276ms")
+        XCTAssertEqual(smooth.summary, "首字节 · 复用 243–276ms · 新建 746–866ms")
         let mixed = reports[1]
         let groups = zh.timingGroups(mixed)
         XCTAssertEqual(groups.map(\.tier), [.smooth, .slow])
         XCTAssertTrue(groups.allSatisfy { $0.displayTier == nil && $0.scope != nil })
-        XCTAssertEqual(groups.map(\.summary), ["首字节 · 新建 812–866ms（2/4） · 复用 257–276ms（2/4）",
-                                                 "总耗时 · 新建 785–995ms（2/4） · 复用 未验证"])
+        XCTAssertEqual(groups.map(\.summary), ["首字节 · 复用 257–276ms（2/4） · 新建 812–866ms（2/4）",
+                                                 "总耗时 · 复用 未验证 · 新建 785–995ms（2/4）"])
         XCTAssertEqual(zh.serviceTableRow(mixed.targetServices[1], in: mixed).metricNote, "总耗时")
         XCTAssertNil(zh.serviceTableRow(mixed.targetServices[0], in: mixed).metricNote)
         XCTAssertEqual(L10n(en: true).serviceTableRow(mixed.targetServices[2], in: mixed).metricNote, "Total")

@@ -30,8 +30,21 @@ extension L10n {
         return units.filter { $0.0 > 0 }.map { "\($0.0)\($0.1)" }.joined(separator: en ? " " : "")
     }
 
-    func stabilitySummary(_ history: HistoryStatistics?) -> String {
-        guard let history else { return en ? "No comparable egress history" : "暂无可比出口记录" }
+    func stabilitySummary(_ history: HistoryStatistics?, report: PurityReport? = nil) -> String {
+        guard let history else {
+            if let report {
+                let reasons = Set(report.reasonCodes ?? [])
+                let egress = report.primaryChecks.first { $0.checkId == "egress_ip" && $0.layer == "egress" }
+                if reasons.contains("IP_SOURCE_MISMATCH") || egress?.meta?.egressState == "address_conflict"
+                    || egress?.meta?.egressState == "conflict" {
+                    return en ? "Excluded due to egress conflict" : "出口冲突，未计入稳定性统计"
+                }
+                if !report.ipv4.isEmpty && egress?.meta?.ipTrusted == false {
+                    return en ? "Excluded while egress is unverified" : "出口未确认，暂不统计"
+                }
+            }
+            return en ? "No comparable egress history" : "暂无可比出口记录"
+        }
         let changes = [("IP", history.ipChanges), ("ASN", history.asnChanges),
                        (en ? "Country" : "国家", history.countryChanges)].compactMap { name, count -> String? in
             guard count > 0 else { return nil }

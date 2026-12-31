@@ -53,10 +53,8 @@ struct MenuBarView: View {
     @ObservedObject var service: CheckerService
     @State private var detailMode: DetailMode = .collapsed
     @State private var showUnscored = false
-    private enum Page { case overview, history, settings, verification }
-    private enum Anchor { case top, notes, details }
+    private enum Page { case overview, details, history, settings, verification }
     @State private var page: Page = .overview
-    @State private var notesExpanded = false
     @State private var confirmClear = false
     @State private var confirmQuit = false
 
@@ -76,6 +74,13 @@ struct MenuBarView: View {
                         return true
                     }
                 }
+            case .details:
+                pageHeader(l.en ? "Details" : "检测详情")
+                ScrollView {
+                    if let report = service.report {
+                        detailsPage(report, history: historySummary).padding(.trailing, 2)
+                    }
+                }
             case .settings:
                 pageHeader(l.settings)
                 ScrollView {
@@ -88,18 +93,8 @@ struct MenuBarView: View {
                 }
             case .overview:
                 headerSection
-                ScrollViewReader { reader in
-                    ScrollView {
-                        mainScrollContent
-                            .padding(.trailing, 2)
-                            .id(Anchor.top)
-                    }
-                    .onChange(of: detailMode) { mode in
-                        scroll(reader, to: mode.isExpanded ? .details : .top)
-                    }
-                    .onChange(of: notesExpanded) { expanded in
-                        if detailMode.isExpanded { scroll(reader, to: expanded ? .notes : .details) }
-                    }
+                ScrollView {
+                    mainScrollContent.padding(.trailing, 2)
                 }
                 if let report = service.report, !report.isV3, !report.manualLinks.isEmpty {
                     manualLinksRow(report)
@@ -116,20 +111,11 @@ struct MenuBarView: View {
         .background(WindowAppearanceBridge(theme: service.appTheme))
         .onChange(of: detailMode) { _ in
             showUnscored = false
-            if !detailMode.isExpanded { notesExpanded = false }
         }
         .onChange(of: isV3) { _ in
             detailMode = .collapsed
-            notesExpanded = false
-            if page == .verification { page = .overview }
-        }
-    }
-
-    private func scroll(_ reader: ScrollViewProxy, to anchor: Anchor) {
-        // 展开后等 SwiftUI 更新文档高度，避免滚动请求被旧的底部边界截掉。
-        Task { @MainActor in
-            await Task.yield()
-            reader.scrollTo(anchor, anchor: .top)
+            showUnscored = false
+            if page == .details || page == .verification { page = .overview }
         }
     }
 
@@ -164,33 +150,10 @@ struct MenuBarView: View {
                         dimensionsRow(dims, scoringVersion: report.scoringVersion)
                     }
                     agentStatusGrid(report)
-                }
-                if !report.isV3 || detailMode.isExpanded {
                     detailsToggleRow(report)
-                        .id(Anchor.details)
-                }
-                if report.isV3 && detailMode.isExpanded {
-                    let notes = l.readinessNotes(report, history: stats)
-                    if !notes.isEmpty {
-                        DisclosureGroup(l.en ? "Further checks (\(notes.count))" : "进一步排查（\(notes.count)）",
-                                        isExpanded: $notesExpanded) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                ForEach(notes, id: \.self) { note in
-                                    Label(note, systemImage: "info.circle")
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 4)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }
-                        .font(.caption.weight(.medium))
-                        .id(Anchor.notes)
+                    if detailMode.isExpanded {
+                        checksList(report)
                     }
-                }
-                if detailMode.isExpanded {
-                    checksList(report)
                 }
             } else if service.isChecking {
                 HStack(spacing: 8) {
@@ -351,6 +314,7 @@ struct MenuBarView: View {
                     .foregroundStyle(service.statusColor)
                     .accessibilityLabel(verdict)
                 Text(l.appTitle).font(.headline).fixedSize()
+                let warningColor: Color = colorScheme == .dark ? .orange : Color(red: 0.68, green: 0.33, blue: 0.0)
                 if let risk = report.risk, ["high", "critical"].contains(risk.level) {
                     let detail = warning.map { "\($0.detail)\n" } ?? ""
                     Text(l.riskLabel(risk))
@@ -360,15 +324,18 @@ struct MenuBarView: View {
                         .help(verdict + " · " + detail + coverageHelp(report))
                 } else if let warning {
                     Text("\(verdict) · \(warning.short)")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(warningColor)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .help("\(verdict)\(l.en ? ": " : "：")\(warning.detail)\n\(coverageHelp(report))")
                 } else {
+                    let verdictColor: Color = report.verdict == "FAIL" ? .red
+                        : (report.verdict == "WARN" ? warningColor
+                            : (report.verdict == "PASS" ? (colorScheme == .dark ? .green : Color(red: 0.02, green: 0.46, blue: 0.31)) : .secondary))
                     Text(verdict)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(verdictColor)
                         .lineLimit(1)
                         .help(coverageHelp(report))
                 }
@@ -440,7 +407,11 @@ struct MenuBarView: View {
         let location = report.locationSummary.isEmpty ? l.unknownRegion : report.locationSummary
         if report.isV3 {
             let route = l.proxyRoutePresentation(report, manual: service.usedManualProxy)
-            let routeColor: Color = route.isWarning ? .orange : (colorScheme == .dark ? .cyan : .accentColor)
+            let isNeutralRoute = !route.isWarning
+                && (report.proxySource.hasPrefix("system/TUN") || report.proxySource == "direct (--direct)")
+            let routeColor: Color = route.isWarning ? .orange
+                : (isNeutralRoute ? .secondary : (colorScheme == .dark ? .cyan : .accentColor))
+            let routeBg: Color = isNeutralRoute ? Color.primary.opacity(0.08) : routeColor.opacity(0.10)
             let mismatch = report.reasonCodes?.contains("IPV6_COUNTRY_MISMATCH") == true
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 7) {
@@ -458,7 +429,7 @@ struct MenuBarView: View {
                             .foregroundStyle(routeColor)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(routeColor.opacity(0.10), in: Capsule())
+                            .background(routeBg, in: Capsule())
                             .help(route.tooltip)
                     }
                     .layoutPriority(1)
@@ -473,8 +444,12 @@ struct MenuBarView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 if let hint = l.egressStatusHint(report) {
+                    let hintColor: Color = hint.isConflict
+                        ? (colorScheme == .dark ? .orange : Color(red: 0.68, green: 0.33, blue: 0.0))
+                        : .secondary
                     Label(hint.label, systemImage: "exclamationmark.circle")
-                        .font(.subheadline)
+                        .font(.caption.weight(hint.isConflict ? .medium : .regular))
+                        .foregroundStyle(hintColor)
                         .fixedSize(horizontal: false, vertical: true)
                         .help(hint.tooltip)
                 }
@@ -706,6 +681,29 @@ struct MenuBarView: View {
             .clipShape(Capsule())
     }
 
+    private func detailsPage(_ report: PurityReport, history: HistoryStatistics?) -> some View {
+        let notes = l.readinessNotes(report, history: history)
+        return VStack(alignment: .leading, spacing: 10) {
+            if !notes.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(l.en ? "Further checks (\(notes.count))" : "进一步排查（\(notes.count)）")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    ForEach(notes, id: \.self) { note in
+                        Label(note, systemImage: "info.circle")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+            }
+            checksList(report)
+        }
+    }
+
     private func checksList(_ report: PurityReport) -> some View {
         let groups = ReportDetailGroups.build(from: report)
         let dims = report.isV3 ? [:] : report.dimensions ?? [:]
@@ -734,6 +732,15 @@ struct MenuBarView: View {
         dims: [String: DimensionScore],
         report: PurityReport
     ) -> some View {
+        let elevateEgress = report.isV3 && l.egressStatusHint(report) != nil
+        if elevateEgress, !groups.consistency.isEmpty {
+            checkGroupSection(
+                title: l.groupConsistencyTitle,
+                scoreBadges: [dimensionScoreChip(label: nil, score: dims[DetailDimension.consistency.rawValue])],
+                checks: groups.consistency,
+                report: report
+            )
+        }
         if !groups.reputation.isEmpty {
             checkGroupSection(
                 title: l.groupReputationTitle,
@@ -743,17 +750,29 @@ struct MenuBarView: View {
             )
         }
         if !groups.servicesAndNetwork.isEmpty {
+            let dominantRoute = dominantServiceRoute(groups.servicesAndNetwork)
+            let routeSubtitle: String? = report.isV3
+                ? dominantRoute.flatMap { code in
+                    let sample = CheckItem(checkId: nil, name: "", status: "pass", summary: "", details: "",
+                                           meta: CheckMeta(probeRoute: code))
+                    guard let label = l.probeRoute(sample) else { return nil }
+                    return l.en ? "Probe route: \(label) · Actual service egress unverified"
+                                : "探测路径：\(label) · 服务实际出口未确认"
+                }
+                : nil
             checkGroupSection(
                 title: l.groupServicesNetworkTitle,
+                subtitle: routeSubtitle,
                 scoreBadges: [
                     dimensionScoreChip(label: l.dimSvc, score: dims[DetailDimension.services.rawValue]),
                     dimensionScoreChip(label: l.dimNet, score: dims[DetailDimension.network.rawValue]),
                 ],
                 checks: groups.servicesAndNetwork,
-                report: report
+                report: report,
+                commonRoute: dominantRoute
             )
         }
-        if !groups.consistency.isEmpty {
+        if !elevateEgress, !groups.consistency.isEmpty {
             checkGroupSection(
                 title: l.groupConsistencyTitle,
                 scoreBadges: [dimensionScoreChip(label: nil, score: dims[DetailDimension.consistency.rawValue])],
@@ -766,6 +785,19 @@ struct MenuBarView: View {
             collapsedItems: groups.collapsedUnscored,
             report: report
         )
+    }
+
+    private func dominantServiceRoute(_ checks: [CheckItem]) -> String? {
+        let routes = checks.compactMap { item -> String? in
+            guard !item.mayBypassProxy, !item.proxyFailureConfirmed,
+                  let route = item.meta?.probeRoute, !route.hasPrefix("webkit_") else { return nil }
+            return route
+        }
+        guard !routes.isEmpty else { return nil }
+        let counts = Dictionary(grouping: routes, by: { $0 }).mapValues(\.count)
+        return counts.max(by: { lhs, rhs in
+            lhs.value != rhs.value ? lhs.value < rhs.value : lhs.key > rhs.key
+        })?.key
     }
 
     @ViewBuilder
@@ -812,13 +844,15 @@ struct MenuBarView: View {
 
     private func checkGroupSection(
         title: String,
+        subtitle: String? = nil,
         scoreBadges: [(String, Color)],
         checks: [CheckItem],
-        report: PurityReport
+        report: PurityReport,
+        commonRoute: String? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            groupHeader(title: title, subtitle: nil, scoreBadges: scoreBadges)
-            checkRows(checks, report: report)
+            groupHeader(title: title, subtitle: subtitle, scoreBadges: scoreBadges)
+            checkRows(checks, report: report, commonRoute: commonRoute)
         }
     }
 
@@ -896,7 +930,8 @@ struct MenuBarView: View {
         }
     }
 
-    private func checkRows(_ checks: [CheckItem], report: PurityReport, showPenalty: Bool = true) -> some View {
+    private func checkRows(_ checks: [CheckItem], report: PurityReport, showPenalty: Bool = true,
+                           commonRoute: String? = nil) -> some View {
         ForEach(checks) { item in
             HStack(alignment: .top, spacing: 8) {
                 Circle()
@@ -919,7 +954,17 @@ struct MenuBarView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    if report.isV3, let route = l.probeRoute(item) {
+                    if report.isV3, item.checkId == "egress_ip", let sources = item.meta?.ipSources, !sources.isEmpty {
+                        ForEach(Array(sources.enumerated()), id: \.offset) { _, src in
+                            let isBypass = src.probeRoute == "system_bypass" || src.probeRoute == "no_proxy"
+                            Text(l.ipSourceEvidenceLine(src))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(isBypass ? Color.orange : .secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    if report.isV3, let route = l.probeRoute(item),
+                       item.mayBypassProxy || item.proxyFailureConfirmed || item.meta?.probeRoute != commonRoute {
                         Text(route + (l.en ? " · Service egress unverified" : " · 服务实际出口未确认"))
                             .font(.caption2)
                             .foregroundStyle(item.mayBypassProxy || item.proxyFailureConfirmed ? Color.orange : .secondary)
@@ -1013,6 +1058,12 @@ struct MenuBarView: View {
     private var footerActions: some View {
         HStack(spacing: isV3 ? 11 : 15) {
             switch page {
+            case .details:
+                if let report = service.report {
+                    Text(l.itemsCount(report.primaryChecks.count))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             case .verification:
                 Text(l.en ? "Manual only" : "仅手动执行").font(.caption).foregroundStyle(.secondary)
             case .settings:
@@ -1040,18 +1091,14 @@ struct MenuBarView: View {
             case .overview:
                 if isV3 {
                     Button {
-                        detailMode = detailMode.togglingDetailsRow()
+                        showUnscored = false
+                        page = .details
                     } label: {
-                        if detailMode.isExpanded {
-                            Label(l.en ? "Overview" : "返回概览", systemImage: "arrow.up")
-                        } else {
-                            Label(l.en ? "Details" : "检测详情", systemImage: "list.bullet.rectangle")
-                        }
+                        Label(l.en ? "Details" : "检测详情", systemImage: "list.bullet.rectangle")
                     }
                     .buttonStyle(.plain)
                     .font(.subheadline.weight(.medium))
                     Button(l.en ? "Test clients" : "客户端实测") {
-                        detailMode = .collapsed
                         page = .verification
                     }
                     .buttonStyle(.plain)
@@ -1060,7 +1107,6 @@ struct MenuBarView: View {
                     .help(l.en ? "Choose clients and review possible charges" : "选择客户端并查看费用提示")
                 }
                 Button {
-                    detailMode = .collapsed
                     page = .history
                 } label: {
                     Label(l.showHistory(service.history.count), systemImage: "clock.arrow.circlepath")
@@ -1071,7 +1117,6 @@ struct MenuBarView: View {
                 Spacer(minLength: 0)
                 Button {
                     service.discardSettingsDraft()
-                    detailMode = .collapsed
                     page = .settings
                 } label: {
                     Label(l.settings, systemImage: "gearshape")

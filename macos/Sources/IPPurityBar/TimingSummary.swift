@@ -53,9 +53,11 @@ extension L10n {
             guard !group.isEmpty else { return nil }
             let cold = group.map { ($0.coldMs, $0.coldTier) }
             let warm = group.map { ($0.reusedMs, $0.warmTier) }
-            let tiers = (cold + warm).filter { $0.0 != nil }.map { $0.1.flatMap(SpeedTier.init) }
-            let worst: SpeedTier? = tiers.contains(nil) ? nil :
-                [SpeedTier.sluggish, .slow, .smooth, .fast].first { tiers.contains($0) }
+            func worstTier(_ samples: [(Int?, String?)]) -> SpeedTier? {
+                let tiers = samples.filter { $0.0 != nil }.map { $0.1.flatMap(SpeedTier.init) }
+                guard !tiers.isEmpty, !tiers.contains(nil) else { return nil }
+                return [SpeedTier.sluggish, .slow, .smooth, .fast].first { tiers.contains($0) }
+            }
             let scope: String?
             if measured.count < targets.count {
                 if measured.count == 1, let title = measured.first?.title {
@@ -68,10 +70,12 @@ extension L10n {
             } else {
                 scope = nil
             }
+            // 全部服务复用连接均有效时，整体档位以复用连接（日常持续对话体验）为准，不因单次冷连偏慢一票否决。
+            let worst: SpeedTier? = scope == nil ? worstTier(warm) : worstTier(cold + warm)
             let unit = metric == "ttfb" ? "TTFB" : (en ? "Total" : "总耗时")
             let title = metric == "ttfb" && !en ? "首字节" : unit
             let first = span(cold, detailed: false), reused = span(warm, detailed: false)
-            let summary = en ? "\(title) · New \(first) · Reused \(reused)" : "\(title) · 新建 \(first) · 复用 \(reused)"
+            let summary = en ? "\(title) · Reused \(reused) · New \(first)" : "\(title) · 复用 \(reused) · 新建 \(first)"
             let coldDetail = span(cold, detailed: true), warmDetail = span(warm, detailed: true)
             let detail = en ? "\(unit)  Cold \(coldDetail) · Warm \(warmDetail)"
                             : "\(unit)  冷连 \(coldDetail) · 热连 \(warmDetail)"

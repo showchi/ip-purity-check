@@ -236,7 +236,7 @@ final class CheckerService: ObservableObject {
             return "…"
         }
         if let report, report.isV3 {
-            return l10n.connectionSummary(report)
+            return l10n.menuBarStatusText(report)
         }
         if let report, let score = report.score {
             return "\(score)"

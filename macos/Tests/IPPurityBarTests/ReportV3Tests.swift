@@ -412,7 +412,7 @@ final class ReportV3Tests: XCTestCase {
         service.report = try CheckerService.decodeReport(old)
         XCTAssertEqual(service.menuBarTitle, "93")
         service.report = try CheckerService.decodeReport(original)
-        XCTAssertEqual(service.menuBarTitle, "API 1/1")
+        XCTAssertEqual(service.menuBarTitle, "JP")
     }
 
     @MainActor
@@ -531,7 +531,7 @@ final class ReportV3Tests: XCTestCase {
         ]
         for (index, error) in errors.enumerated() {
             await service.runChecks(using: { _ in sample }, persist: { _ in })
-            XCTAssertEqual(service.menuBarTitle, "API 1/1")
+            XCTAssertEqual(service.menuBarTitle, "JP")
             service.copiedIP = true
             await service.runChecks(using: { _ in throw error }, persist: { _ in XCTFail("Failed check saved") })
             XCTAssertNil(service.report)
@@ -995,11 +995,13 @@ final class ReportV3Tests: XCTestCase {
         v6MisRaw["checks"] = v6Checks
         let v6MisRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: v6MisRaw))
         XCTAssertNil(zh.egressStatusHint(v6MisRep))
+        XCTAssertEqual(zh.menuBarStatusText(v6MisRep), "1/1")
 
-        // PAC 启用且默认网络已 HTTPS 验证 IPv4 时，仍应提示 PAC 未执行
+        // PAC 启用且默认网络已 HTTPS 验证 IPv4 时，仍应提示 PAC 未执行且菜单栏不显示干净国家码
         v6MisRaw["proxy_source"] = "system (macOS PAC)"
         let pacVerifiedRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: v6MisRaw))
         XCTAssertTrue(zh.egressStatusHint(pacVerifiedRep)?.label.contains("PAC 未执行") == true)
+        XCTAssertEqual(zh.menuBarStatusText(pacVerifiedRep), "1/1")
 
         // 仅 api.ipify.org（无 country）成功时不得宣称“单源定位/双源交叉核验”
         var ipifyRaw = try fields(report(ipv4: "192.0.2.10"))
@@ -1334,5 +1336,124 @@ final class ReportV3Tests: XCTestCase {
                                                     from: JSONSerialization.data(withJSONObject: fallbackRaw))
         XCTAssertEqual(zh.headerWarningSummary(fallbackWarn)?.short, "本地保守合并")
         XCTAssertEqual(en.headerWarningSummary(fallbackWarn)?.short, "Local fallback")
+    }
+
+    func testFirstPrinciplesPresentationShowsConflictSourcesReusedSpeedAndCompactMenuBar() throws {
+        let zh = L10n(en: false), en = L10n(en: true)
+
+        // 1. 出口冲突直接列出冲突来源与 IP，且菜单栏不误报国家码，稳定性说明未入库原因
+        var conflictRaw = try fields(report(ipv4: "13.208.78.90", verdict: "WARN"))
+        conflictRaw["reason_codes"] = ["IP_SOURCE_MISMATCH"]
+        var conflictChecks = try XCTUnwrap(conflictRaw["checks"] as? [[String: Any]])
+        conflictChecks[0]["reason_code"] = "IP_SOURCE_MISMATCH"
+        conflictChecks[0]["meta"] = [
+            "country_trusted": false, "ip_trusted": false, "source_conflict": true,
+            "egress_state": "address_conflict",
+            "ip_sources": [
+                ["source": "ipinfo.io", "ipv4": "13.208.78.90", "country": "JP", "probe_route": "default"],
+                ["source": "ip-api.com", "ipv4": "203.0.113.5", "country": "CN", "probe_route": "default"],
+            ],
+        ]
+        conflictRaw["checks"] = conflictChecks
+        let conflictRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: conflictRaw))
+        let conflictHint = try XCTUnwrap(zh.egressStatusHint(conflictRep))
+        XCTAssertTrue(conflictHint.isConflict)
+        XCTAssertEqual(conflictHint.label, "出口冲突 · ipinfo.io 13.208.78.90 (JP) ≠ ip-api.com 203.0.113.5 (CN)")
+        XCTAssertTrue(en.egressStatusHint(conflictRep)?.label.contains("Egress conflict · ipinfo.io 13.208.78.90 (JP) ≠ ip-api.com 203.0.113.5 (CN)") == true)
+        XCTAssertEqual(zh.menuBarStatusText(conflictRep), "1/1")
+        XCTAssertEqual(zh.stabilitySummary(nil, report: conflictRep), "出口冲突，未计入稳定性统计")
+
+        // 2. 地区标注分歧有 ip_sources 时直接展示分歧来源
+        var geoSrcRaw = try fields(report(ipv4: "192.0.2.10", verdict: "WARN"))
+        geoSrcRaw["reason_codes"] = ["GEO_DISAGREEMENT"]
+        var geoSrcChecks = try XCTUnwrap(geoSrcRaw["checks"] as? [[String: Any]])
+        geoSrcChecks[0]["reason_code"] = "GEO_DISAGREEMENT"
+        geoSrcChecks[0]["meta"] = [
+            "country_trusted": true, "ip_trusted": true, "source_conflict": true,
+            "egress_state": "geo_disagreement",
+            "ip_sources": [
+                ["source": "ipinfo.io", "ipv4": "192.0.2.10", "country": "JP"],
+                ["source": "ip-api.com", "ipv4": "192.0.2.10", "country": "US"],
+            ],
+        ]
+        geoSrcRaw["checks"] = geoSrcChecks
+        let geoSrcRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: geoSrcRaw))
+        XCTAssertEqual(zh.egressStatusHint(geoSrcRep)?.label, "地区标注分歧 · ipinfo.io JP ≠ ip-api.com US")
+        XCTAssertEqual(zh.menuBarStatusText(geoSrcRep), "1/1")
+
+        // 3. 复用连接全部流畅但单个冷连卡顿时，网速主档位以复用为准（流畅，而非卡顿）
+        var speedRaw = try fields(report(ipv4: "13.208.78.90", verdict: "WARN"))
+        speedRaw["services"] = [
+            [
+                "id": "codex", "title": "Codex", "target": true, "status": "pass", "api_status": "pass",
+                "probe_scope": "api", "expected_response": true, "layer": "L1", "latency_ms": 1160,
+                "detail": "", "detail_codes": [], "reason_codes": [], "evidence_level": "full",
+                "region_policy": ["basis": "egress", "source": "https://example.invalid", "checked_at": "2026-12-30", "status": "supported"],
+                "advice": "reachable",
+                "speed": ["score": 78, "metric": "ttfb", "cold_ms": 1160, "warm_ms": 314,
+                          "cold_tier": "slow", "warm_tier": "smooth", "reason_codes": [], "evidence_level": "full"],
+            ],
+            [
+                "id": "antigravity", "title": "Antigravity", "target": true, "status": "warn", "api_status": "pass",
+                "probe_scope": "gateway", "expected_response": true, "layer": "L1", "latency_ms": 2263,
+                "detail": "", "detail_codes": [], "reason_codes": ["SLOW_RESPONSE"], "evidence_level": "full",
+                "region_policy": ["basis": "account", "source": "https://example.invalid", "checked_at": "2026-12-30", "status": "unknown"],
+                "advice": "caution",
+                "speed": ["score": 55, "metric": "ttfb", "cold_ms": 2263, "warm_ms": 194,
+                          "cold_tier": "sluggish", "warm_tier": "fast", "reason_codes": [], "evidence_level": "full"],
+            ],
+        ]
+        var speedChecks = try XCTUnwrap(speedRaw["checks"] as? [[String: Any]])
+        speedChecks.append([
+            "id": "antigravity_api", "name": "Antigravity", "summary": "", "details": "", "status": "pass",
+            "layer": "L1", "client_mode": "curl", "meta": ["http_status": 404],
+        ])
+        speedRaw["checks"] = speedChecks
+        let speedRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: speedRaw))
+        let group = try XCTUnwrap(zh.timingGroups(speedRep).first)
+        XCTAssertNil(group.scope)
+        XCTAssertEqual(group.displayTier, .smooth)
+        XCTAssertEqual(group.summary, "首字节 · 复用 194–314ms · 新建 1160–2263ms")
+        XCTAssertEqual(zh.menuBarStatusText(speedRep), "JP")
+
+        // 4. 目标未全部可达时，菜单栏显示可达计数而非国家码
+        let failedRep = try report(api: "fail", verdict: "FAIL")
+        XCTAssertEqual(zh.menuBarStatusText(failedRep), "0/1")
+
+        // 5. 出口冲突下 Antigravity 仍保留「账号关联地区待核」；ipSources 单源绕过亦会阻止国家码并展示 probeRoute
+        var antiConflictRaw = speedRaw
+        antiConflictRaw["reason_codes"] = ["IP_SOURCE_MISMATCH"]
+        var antiChecks = try XCTUnwrap(antiConflictRaw["checks"] as? [[String: Any]])
+        antiChecks[0]["reason_code"] = "IP_SOURCE_MISMATCH"
+        antiChecks[0]["meta"] = [
+            "country_trusted": false, "ip_trusted": false, "source_conflict": true,
+            "egress_state": "address_conflict",
+            "ip_sources": [
+                ["source": "ipinfo.io", "ipv4": "13.208.78.90", "country": "JP", "probe_route": "system_bypass"],
+                ["source": "ip-api.com", "ipv4": "203.0.113.5", "country": "CN", "probe_route": "system_proxy"],
+            ],
+        ]
+        antiConflictRaw["checks"] = antiChecks
+        let antiConflictRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: antiConflictRaw))
+        let antiRow = zh.serviceTableRow(try XCTUnwrap(antiConflictRep.targetServices.first { $0.id == "antigravity" }),
+                                         in: antiConflictRep)
+        XCTAssertEqual(antiRow.regionNote, "账号关联地区待核")
+        XCTAssertEqual(zh.ipSourceEvidenceLine(IPSource(source: "ipinfo.io", ipv4: "13.208.78.90", country: "JP", probeRoute: "system_bypass")),
+                       "ipinfo.io 13.208.78.90 (JP) · 绕过系统代理")
+        XCTAssertEqual(en.ipSourceEvidenceLine(IPSource(source: "ipinfo.io", ipv4: "13.208.78.90", country: "JP", probeRoute: "system_bypass")),
+                       "ipinfo.io 13.208.78.90 (JP) · Bypassed macOS proxy")
+
+        var bypassOnlyRaw = speedRaw
+        var bypassChecks = try XCTUnwrap(bypassOnlyRaw["checks"] as? [[String: Any]])
+        bypassChecks[0]["meta"] = [
+            "country_trusted": true, "ip_trusted": true, "source_conflict": false,
+            "egress_state": "verified",
+            "ip_sources": [
+                ["source": "ipinfo.io", "ipv4": "13.208.78.90", "country": "JP", "probe_route": "system_bypass"],
+            ],
+        ]
+        bypassOnlyRaw["checks"] = bypassChecks
+        let bypassOnlyRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: bypassOnlyRaw))
+        XCTAssertEqual(zh.menuBarStatusText(bypassOnlyRep), "2/2")
     }
 }

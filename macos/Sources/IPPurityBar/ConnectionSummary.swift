@@ -13,6 +13,29 @@ extension L10n {
         }.joined(separator: " · ")
     }
 
+    /// 菜单栏常驻极简文案：全部可达且地区已通过 HTTPS 核实时显示国家码（如 JP），否则显示可达计数（如 4/4、3/4）。
+    func menuBarStatusText(_ report: PurityReport) -> String {
+        let services = report.targetServices
+        guard !services.isEmpty else { return "—" }
+        let reached = services.filter(\.reached).count
+        if reached == services.count {
+            let reasons = Set(report.reasonCodes ?? [])
+            let egress = report.primaryChecks.first { $0.checkId == "egress_ip" && $0.layer == "egress" }
+            let country = report.country.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let isCleanCountry = country.utf8.count == 2
+                && country.utf8.allSatisfy({ (65...90).contains($0) })
+                && !reasons.contains("IP_SOURCE_MISMATCH")
+                && !reasons.contains("GEO_DISAGREEMENT")
+                && !reasons.contains("IPV6_COUNTRY_MISMATCH")
+                && !reasons.contains("PROXY_ROUTE_EXCEPTION")
+                && egress?.meta?.countryTrusted == true
+                && egress?.meta?.sourceConflict != true
+                && egressStatusHint(report) == nil
+            if isCleanCountry { return country }
+        }
+        return "\(reached)/\(services.count)"
+    }
+
     func agentSummary(_ report: PurityReport) -> String? {
         let services = report.targetServices
         if let advice = report.usage?["agent"], advice.code == "blocked", services.count > 1,
