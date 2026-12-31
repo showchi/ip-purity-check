@@ -33,6 +33,22 @@ private struct WindowAppearanceBridge: NSViewRepresentable {
     }
 }
 
+private struct NonGreedyMaxWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let capped = proposal.width.map { min($0, maxWidth) } ?? maxWidth
+        let size = child.sizeThatFits(ProposedViewSize(width: capped, height: proposal.height))
+        return CGSize(width: min(size.width, maxWidth), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 struct MenuBarView: View {
     @ObservedObject var service: CheckerService
     @State private var detailMode: DetailMode = .collapsed
@@ -56,7 +72,7 @@ struct MenuBarView: View {
                     mainScrollContent
                         .padding(.trailing, 2)
                 }
-                if let report = service.report, !report.manualLinks.isEmpty {
+                if let report = service.report, !report.isV3, !report.manualLinks.isEmpty {
                     manualLinksRow(report)
                 }
             }
@@ -65,7 +81,8 @@ struct MenuBarView: View {
             footerActions
         }
         .padding(14)
-        .frame(width: isV3 ? 428 : 370, height: isV3 ? 610 : 460, alignment: .top)
+        .frame(width: isV3 ? 436 : 370, height: isV3 ? 550 : 460, alignment: .top)
+        .background(Color(nsColor: .windowBackgroundColor))
         .background(WindowAppearanceBridge(theme: service.appTheme))
         .onChange(of: detailMode) { _ in
             showUnscored = false
@@ -277,6 +294,14 @@ struct MenuBarView: View {
                         .font(.headline)
                         .lineLimit(1)
                     if let report = service.report {
+                        let badgeHelp: String = {
+                            guard report.isV3 else { return "" }
+                            if let cov = report.coverage {
+                                let covText = l.en ? "Coverage \(cov.corePassed)/\(cov.coreTotal)" : "证据覆盖 \(cov.corePassed)/\(cov.coreTotal)"
+                                return "\(covText) · \(l.probeScope)"
+                            }
+                            return l.probeScope
+                        }()
                         Text(report.isV3 ? l.readinessLabel(report.verdict) : l.verdictLabel(report.verdict))
                             .font(.caption2.bold())
                             .lineLimit(1)
@@ -286,6 +311,7 @@ struct MenuBarView: View {
                             .background(service.statusColor.opacity(0.18))
                             .foregroundStyle(service.statusColor)
                             .clipShape(Capsule())
+                            .help(badgeHelp)
                         if let tier = report.speedTier {
                             let tierColor = speedTierColor(tier)
                             Text(l.speedTierLabel(tier))
@@ -313,15 +339,10 @@ struct MenuBarView: View {
 
             Spacer()
 
-            if let report = service.report {
-                if report.isV3 {
-                    Text(l.en ? "Expected \(report.probeSummary)" : "预期响应 \(report.probeSummary)")
-                        .font(.caption.bold().monospacedDigit())
-                } else {
-                    Text(report.score.map(String.init) ?? "—")
-                        .font(.system(size: 28, weight: .bold, design: .rounded))
-                        .foregroundStyle(service.statusColor)
-                }
+            if let report = service.report, !report.isV3 {
+                Text(report.score.map(String.init) ?? "—")
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                    .foregroundStyle(service.statusColor)
             }
 
             Button {
@@ -345,8 +366,16 @@ struct MenuBarView: View {
     }
 
     private func summaryCard(_ report: PurityReport) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        let netType = report.isV3
+            ? l.networkTypePresentation(report)
+            : L10n.NetworkTypePresentation(label: l.ipTypeLabel(report.ipType), tooltip: l.ipTypeLabel(report.ipType), isConflict: false)
+        let route = report.isV3 ? l.proxyRoutePresentation(report) : nil
+        let egressHint = report.isV3 ? l.egressStatusHint(report) : nil
+        let ipv6Mismatch = report.reasonCodes?.contains("IPV6_COUNTRY_MISMATCH") == true
+        let showIPv6Inline = report.isV3 && (ipv6Mismatch || (report.coverage?.ipv6Verified == true && !report.ipv6.isEmpty))
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
                 Text(report.ipv4.isEmpty ? l.noIPv4 : report.ipv4)
                     .font(.system(.subheadline, design: .monospaced).bold())
                 if !report.ipv4.isEmpty {
@@ -360,37 +389,68 @@ struct MenuBarView: View {
                     .foregroundStyle(service.copiedIP ? .green : .secondary)
                     .help(l.copyIPHelp)
                 }
-                Spacer()
-                Text(report.isV3 ? l.ipTypeSignal(report.ipType) : l.ipTypeLabel(report.ipType))
-                    .font(.caption2)
-                    .padding(.horizontal, 6)
+                Spacer(minLength: 4)
+                Text(netType.label)
+                    .font(.caption2.weight(netType.isConflict ? .medium : .regular))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(netType.isConflict ? Color.orange : Color.primary)
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.08))
+                    .background((netType.isConflict ? Color.orange : Color.primary).opacity(netType.isConflict ? 0.14 : 0.08))
                     .clipShape(Capsule())
+                    .help(netType.tooltip)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Label(report.locationSummary.isEmpty ? l.unknownRegion : report.locationSummary, systemImage: "globe")
-                if report.reasonCodes?.contains("GEO_DISAGREEMENT") == true {
-                    Text(l.en ? "Geo mismatch" : "定位分歧").foregroundStyle(.orange)
-                } else if report.reasonCodes?.contains("IP_SOURCE_MISMATCH") == true {
-                    Text(l.en ? "Source conflict" : "出口冲突").foregroundStyle(.orange)
-                }
+                    .lineLimit(1)
                 if !report.providerSummary.isEmpty {
                     Text("·")
                     Text(report.providerSummary).lineLimit(1)
                 }
-                if report.isV3 {
-                    Spacer(minLength: 0)
+                Spacer(minLength: 4)
+                if showIPv6Inline {
                     Text(l.ipv6Label(report))
                         .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(report.reasonCodes?.contains("IPV6_COUNTRY_MISMATCH") == true ? Color.orange : Color.secondary)
+                        .foregroundStyle(ipv6Mismatch ? Color.orange : Color.secondary)
+                }
+                if let route {
+                    NonGreedyMaxWidthLayout(maxWidth: 165) {
+                        Text(route.label)
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(route.isWarning ? Color.orange : Color.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background((route.isWarning ? Color.orange : Color.primary).opacity(route.isWarning ? 0.13 : 0.07))
+                            .clipShape(Capsule())
+                            .help(route.tooltip)
+                    }
                 }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+            if let egressHint {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Text(egressHint.label)
+                        .font(.caption2)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .help(egressHint.tooltip)
+            }
         }
-        .padding(10)
-        .background(Color.primary.opacity(0.05))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.primary.opacity(0.10), lineWidth: 0.5)
+        )
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
@@ -553,7 +613,11 @@ struct MenuBarView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color.primary.opacity(0.04))
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
         .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
@@ -576,6 +640,13 @@ struct MenuBarView: View {
                 focusedDimensionSection(activeDim, groups: groups, dims: dims, report: report)
             } else {
                 allGroupedSections(groups: groups, dims: dims, report: report)
+            }
+            if report.isV3 && !report.manualLinks.isEmpty {
+                Divider()
+                Text(l.en ? "External verification" : "外部网页补检")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.secondary)
+                manualLinksRow(report)
             }
         }
         .padding(.horizontal, 4)

@@ -701,4 +701,404 @@ final class ReportV3Tests: XCTestCase {
         XCTAssertFalse(encoded.contains("secret-one"))
         XCTAssertFalse(encoded.contains("secret-two"))
     }
+
+    func testCompactPopoverPresentationsReconcileConflictsAndExplainEgressAndRoute() throws {
+        let zh = L10n(en: false), en = L10n(en: true)
+        var raw = try fields(report(ipv4: "45.192.201.215"))
+        raw["ip_type"] = "mobile"
+        raw["proxy_source"] = "system (macOS)"
+        raw["proxy_used"] = "http://127.0.0.1:7890"
+        raw["reason_codes"] = ["EGRESS_UNVERIFIED", "HOSTING_NETWORK"]
+        raw["risk"] = [
+            "level": "elevated",
+            "observation": "no_alert",
+            "evidence_level": "partial",
+            "providers_total": 3,
+            "reason_codes": ["HOSTING_NETWORK", "EGRESS_UNVERIFIED"],
+            "sharing": "unknown",
+            "network_types": ["abuseipdb": "datacenter"],
+        ]
+        var checks = try XCTUnwrap(raw["checks"] as? [[String: Any]])
+        checks[0]["meta"] = [
+            "country_trusted": false,
+            "ip_trusted": false,
+            "source_conflict": false,
+            "egress_state": "unverified",
+            "ip_sources": [["source": "ip-api.com", "ipv4": "45.192.201.215", "country": "JP"]],
+        ]
+        checks.append([
+            "id": "abuseipdb", "name": "AbuseIPDB", "layer": "reputation",
+            "summary": "", "details": "", "status": "pass",
+            "meta": ["score": 0, "reports": 0],
+        ])
+        raw["checks"] = checks
+        let rep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: raw))
+
+        // 1. 网络属性分歧：ip-api 移动网络 vs AbuseIPDB 机房特征
+        let zhNet = zh.networkTypePresentation(rep)
+        let enNet = en.networkTypePresentation(rep)
+        XCTAssertTrue(zhNet.isConflict)
+        XCTAssertEqual(zhNet.label, "属性分歧")
+        XCTAssertTrue(zhNet.tooltip.contains("移动网络特征") && zhNet.tooltip.contains("AbuseIPDB：机房特征"))
+        XCTAssertEqual(enNet.label, "Mixed type")
+
+        // 一致时无分歧；proxy/vpn + datacenter 兼容保留「代理 / VPN 特征」
+        raw["ip_type"] = "hosting"
+        let consistentRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: raw))
+        XCTAssertFalse(zh.networkTypePresentation(consistentRep).isConflict)
+        XCTAssertEqual(zh.networkTypePresentation(consistentRep).label, "机房特征")
+        raw["ip_type"] = "proxy/vpn"
+        let proxyHostingRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: raw))
+        XCTAssertFalse(zh.networkTypePresentation(proxyHostingRep).isConflict)
+        XCTAssertEqual(zh.networkTypePresentation(proxyHostingRep).label, "代理 / VPN 特征")
+        XCTAssertTrue(zh.networkTypePresentation(proxyHostingRep).tooltip.contains("AbuseIPDB：机房特征"))
+
+        // 2. 代理路径紧凑展示与凭据零回显（含正常凭据、歧义凭据、IPv6、PAC）
+        XCTAssertEqual(zh.proxyRoutePresentation(consistentRep).label, "系统代理 :7890")
+        XCTAssertEqual(en.proxyRoutePresentation(consistentRep).label, "macOS proxy :7890")
+        XCTAssertFalse(zh.proxyRoutePresentation(consistentRep).isWarning)
+
+        var secretRaw = raw
+        secretRaw["proxy_source"] = "cli (--proxy)"
+        secretRaw["proxy_used"] = "http://alice:super-secret@proxy.invalid:3128"
+        let secretRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: secretRaw))
+        let secretRoute = zh.proxyRoutePresentation(secretRep)
+        XCTAssertEqual(secretRoute.label, "自定义 proxy.invalid:3128")
+        XCTAssertFalse(secretRoute.tooltip.contains("super-secret"))
+        XCTAssertFalse(secretRoute.tooltip.contains("alice"))
+
+        var ambigRaw = raw
+        ambigRaw["proxy_source"] = "cli (--proxy)"
+        ambigRaw["proxy_used"] = "http://sample_user:123#456@proxy.invalid:3128"
+        let ambigRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: ambigRaw))
+        let ambigRoute = zh.proxyRoutePresentation(ambigRep)
+        XCTAssertFalse(ambigRoute.label.contains("sample_user"))
+        XCTAssertFalse(ambigRoute.tooltip.contains("sample_user"))
+        XCTAssertTrue(ambigRoute.tooltip.contains("***"))
+
+        var ipv6Raw = raw
+        ipv6Raw["proxy_source"] = "system (macOS)"
+        ipv6Raw["proxy_used"] = "http://[2001:db8::1]:7890"
+        let ipv6Rep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: ipv6Raw))
+        XCTAssertEqual(zh.proxyRoutePresentation(ipv6Rep).label, "系统代理 [2001:db8::1]:7890")
+
+        raw["proxy_source"] = "system (macOS PAC)"
+        raw["proxy_used"] = "none"
+        let pacRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: raw))
+        XCTAssertTrue(zh.proxyRoutePresentation(pacRep).isWarning)
+        XCTAssertEqual(zh.proxyRoutePresentation(pacRep).label, "PAC 未执行")
+        raw["proxy_source"] = "system/TUN (未检测到代理环境变量)"
+        let tunRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: raw))
+        XCTAssertEqual(zh.proxyRoutePresentation(tunRep).label, "默认网络")
+        XCTAssertEqual(en.proxyRoutePresentation(tunRep).label, "Default / TUN")
+
+        // 3. 出口待核原因矩阵：仅明文 HTTP、GEO_DISAGREEMENT(含 source_conflict=true)、IPV6_COUNTRY_MISMATCH 不误伤、api.ipify.org、PAC 可达
+        let zhHint = try XCTUnwrap(zh.egressStatusHint(tunRep))
+        let enHint = try XCTUnwrap(en.egressStatusHint(tunRep))
+        XCTAssertTrue(zhHint.label.contains("HTTP"))
+        XCTAssertTrue(zhHint.tooltip.contains("ip-api.com"))
+        XCTAssertTrue(enHint.label.contains("ip-api.com"))
+
+        // GEO_DISAGREEMENT 带真实 source_conflict=true 时必须命中定位分歧而非 IPv4 冲突
+        var geoRaw = try fields(report(ipv4: "192.0.2.10"))
+        geoRaw["reason_codes"] = ["GEO_DISAGREEMENT"]
+        var geoChecks = try XCTUnwrap(geoRaw["checks"] as? [[String: Any]])
+        geoChecks[0]["reason_code"] = "GEO_DISAGREEMENT"
+        geoChecks[0]["meta"] = ["country_trusted": false, "ip_trusted": true, "source_conflict": true, "egress_state": "geo_disagreement"]
+        geoRaw["checks"] = geoChecks
+        let geoRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: geoRaw))
+        XCTAssertEqual(zh.egressStatusHint(geoRep)?.label, "多源地区标注不一致，仅作参考")
+
+        // IPv4 已由 HTTPS 验证但风控带 EGRESS_UNVERIFIED（如 IPV6_COUNTRY_MISMATCH）时不得误报 IPv4 地区待核
+        var v6MisRaw = try fields(report(ipv4: "192.0.2.10"))
+        v6MisRaw["reason_codes"] = ["IPV6_COUNTRY_MISMATCH", "EGRESS_UNVERIFIED"]
+        var v6Checks = try XCTUnwrap(v6MisRaw["checks"] as? [[String: Any]])
+        v6Checks[0]["reason_code"] = ""
+        v6Checks[0]["meta"] = ["country_trusted": true, "ip_trusted": true, "source_conflict": false, "egress_state": "verified",
+                               "ip_sources": [["source": "ipinfo.io", "ipv4": "192.0.2.10", "country": "JP"]]]
+        v6MisRaw["checks"] = v6Checks
+        let v6MisRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: v6MisRaw))
+        XCTAssertNil(zh.egressStatusHint(v6MisRep))
+
+        // PAC 启用且默认网络已 HTTPS 验证 IPv4 时，仍应提示 PAC 未执行
+        v6MisRaw["proxy_source"] = "system (macOS PAC)"
+        let pacVerifiedRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: v6MisRaw))
+        XCTAssertTrue(zh.egressStatusHint(pacVerifiedRep)?.label.contains("PAC 未执行") == true)
+
+        // 仅 api.ipify.org（无 country）成功时不得宣称“单源定位/双源交叉核验”
+        var ipifyRaw = try fields(report(ipv4: "192.0.2.10"))
+        var ipifyChecks = try XCTUnwrap(ipifyRaw["checks"] as? [[String: Any]])
+        ipifyChecks[0]["reason_code"] = "COUNTRY_UNKNOWN"
+        ipifyChecks[0]["meta"] = ["country_trusted": false, "ip_trusted": true, "source_conflict": false, "egress_state": "country_unknown",
+                                  "ip_sources": [["source": "api.ipify.org", "ipv4": "192.0.2.10", "country": ""]]]
+        ipifyRaw["checks"] = ipifyChecks
+        let ipifyRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: ipifyRaw))
+        let ipifyHint = try XCTUnwrap(zh.egressStatusHint(ipifyRep))
+        XCTAssertTrue(ipifyHint.label.contains("未返回地区信息"))
+        XCTAssertFalse(ipifyHint.tooltip.contains("双源"))
+
+        // 4. 紧凑风险摘要：合并因果，去掉「共享程度未知」和重复「IPv6 未验证」，完整内容保留在 tooltip
+        let compactRisk = try XCTUnwrap(zh.compactRiskSummary(tunRep))
+        XCTAssertEqual(compactRisk.badge, "轻度风险")
+        XCTAssertTrue(compactRisk.summary.contains("机房特征（AbuseIPDB）导致轻度风险"))
+        XCTAssertTrue(compactRisk.summary.contains("举报与欺诈分无告警"))
+        XCTAssertTrue(compactRisk.detail.contains("AbuseIPDB 近 90 天举报 0 次"))
+        XCTAssertFalse(compactRisk.detail.contains("共享程度未知"))
+        XCTAssertFalse(compactRisk.detail.contains("IPv6 未验证"))
+        XCTAssertTrue(compactRisk.tooltip.contains("共享程度未知"))
+        XCTAssertTrue(compactRisk.tooltip.contains("验证频率"))
+
+        // 5. 合并 Claude Web (curl + webkit) 重复质询文案（含不等连击数不跨客户端归因）与四列对比表边界
+        var tableRaw = try fields(report(ipv4: "45.192.201.215"))
+        tableRaw["verdict"] = "WARN"
+        tableRaw["usage"] = [
+            "agent": ["code": "cold_slow", "targets": ["claude"]],
+            "browser": ["code": "challenge", "targets": ["claude_web", "claude_web_safari"]],
+            "account": ["code": "route", "targets": []],
+        ]
+        var tChecks = try XCTUnwrap(tableRaw["checks"] as? [[String: Any]])
+        tChecks.removeAll { ["claude_web", "openai_api"].contains($0["id"] as? String ?? "") }
+        tChecks.append(contentsOf: [
+            ["id": "claude_web", "name": "Claude Web", "layer": "L2", "status": "warn",
+             "reason_code": "WEB_CHALLENGE", "client_mode": "curl", "summary": "", "details": "",
+             "meta": ["http_status": 403]],
+            ["id": "claude_web_safari", "name": "Claude Safari", "layer": "L2", "status": "warn",
+             "reason_code": "WEB_CHALLENGE", "client_mode": "webkit", "summary": "", "details": "",
+             "meta": ["http_status": 403, "safari_state": "challenge"]],
+            ["id": "google_gemini_api", "name": "Gemini", "layer": "L1", "status": "pass",
+             "summary": "", "details": "", "meta": ["http_status": 404]],
+            ["id": "antigravity_api", "name": "Antigravity", "layer": "L1", "status": "pass",
+             "summary": "", "details": "", "meta": ["http_status": 404]],
+            ["id": "antigravity_daily", "name": "Antigravity Daily", "layer": "L2", "status": "warn",
+             "reason_code": "SLOW_RESPONSE", "summary": "", "details": "", "latency_ms": 3500],
+            ["id": "google_oauth", "name": "Google OAuth", "layer": "L2", "status": "fail",
+             "reason_code": "WEB_ACCESS_DENIED", "summary": "", "details": "", "meta": ["http_status": 403]],
+            ["id": "openai_api", "name": "OpenAI", "layer": "L1", "status": "warn",
+             "reason_code": "SERVICE_RATE_LIMITED", "summary": "", "details": "", "meta": ["http_status": 429]],
+        ])
+        tableRaw["checks"] = tChecks
+        var tServices = try XCTUnwrap(tableRaw["services"] as? [[String: Any]])
+        tServices[0]["speed"] = ["score": 95, "metric": "ttfb", "cold_ms": 988, "warm_ms": 145,
+                                 "cold_tier": "slow", "warm_tier": "fast", "evidence_level": "full", "reason_codes": []]
+        tServices[1]["id"] = "gemini"
+        tServices[1]["title"] = "Gemini"
+        tServices[1]["target"] = true
+        tServices[1]["probe_scope"] = "gateway"
+        tServices[1]["speed"] = ["score": 95, "metric": "ttfb", "cold_ms": 290, "warm_ms": 160,
+                                 "cold_tier": "fast", "warm_tier": "fast", "evidence_level": "full", "reason_codes": []]
+        var antiSvc = tServices[1]
+        antiSvc["id"] = "antigravity"
+        antiSvc["title"] = "Antigravity"
+        antiSvc["status"] = "fail"
+        antiSvc["region_policy"] = ["status": "supported", "source": "https://example.invalid",
+                                    "checked_at": "2026-12-30", "basis": "account"]
+        var codexSvc = tServices[0]
+        codexSvc["id"] = "codex"
+        codexSvc["title"] = "Codex"
+        codexSvc["status"] = "warn"
+        codexSvc["api_status"] = "warn"
+        codexSvc["expected_response"] = false
+        codexSvc["region_policy"] = ["status": "unsupported", "source": "https://example.invalid",
+                                     "checked_at": "2026-12-30", "basis": "egress"]
+        tServices.append(contentsOf: [antiSvc, codexSvc])
+        tableRaw["services"] = tServices
+        let tableRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: tableRaw))
+
+        let mergedZh = try XCTUnwrap(zh.compactBrowserAdvice(tableRep))
+        let mergedEn = try XCTUnwrap(en.compactBrowserAdvice(tableRep))
+        XCTAssertEqual(mergedZh, "Claude Web 触发质询（curl / Safari），请用日常浏览器复核")
+        XCTAssertEqual(mergedEn, "Claude Web challenged (curl / Safari). Verify in your usual browser.")
+
+        // curl 连续 3 次而 Safari 仅 1 次时，不得把 3 次误归因到 Safari
+        let now = Date()
+        let streakHistory: [HistorySnapshot] = (0..<3).map { idx in
+            var samples = [EndpointSample(endpointID: "claude_web", serviceIDs: ["claude"], clientMode: "curl",
+                                          layer: "L2", status: "warn", reasonCode: "WEB_CHALLENGE", httpStatus: 403,
+                                          latencyMs: nil, timing: nil, speedMetric: nil, coldMs: nil, warmMs: nil)]
+            if idx == 0 {
+                samples.append(EndpointSample(endpointID: "claude_web_safari", serviceIDs: ["claude"], clientMode: "webkit",
+                                              layer: "L2", status: "warn", reasonCode: "WEB_CHALLENGE", httpStatus: 403,
+                                              latencyMs: nil, timing: nil, speedMetric: nil, coldMs: nil, warmMs: nil))
+            }
+            return HistorySnapshot(timestamp: now.addingTimeInterval(Double(-idx * 60)), ipv4: "45.192.201.215",
+                                   asn: "AS401615", country: "JP", score: nil, verdict: "WARN", scoringVersion: "3.1",
+                                   proxyMode: "system/TUN", proxyIdentity: "", endpointSamples: samples,
+                                   addressVerified: true, locationVerified: true)
+        }
+        let streakStats = try XCTUnwrap(HistoryStatistics(streakHistory, targets: ["claude"], now: now))
+        let splitStreakZh = try XCTUnwrap(zh.compactBrowserAdvice(tableRep, history: streakStats))
+        XCTAssertEqual(splitStreakZh, "Claude Web 触发质询（curl 连续 3 次 / Safari），请优先确认日常浏览器是否也反复要求验证")
+
+        let claudeRow = zh.serviceTableRow(try XCTUnwrap(tableRep.targetServices.first { $0.id == "claude" }), in: tableRep)
+        XCTAssertEqual(claudeRow.scopeLabel, "接口可达 · 网页质询")
+        XCTAssertEqual(claudeRow.scopeTone, "warn")
+        XCTAssertEqual(claudeRow.newConnText, "988ms")
+        XCTAssertEqual(claudeRow.newConnTone, "warn")
+        XCTAssertEqual(claudeRow.reusedConnText, "145ms")
+        XCTAssertEqual(claudeRow.reusedConnTone, "fast")
+
+        // google_oauth 是 Gemini 与 Antigravity 共享入口；此处同时验证两者受 google_oauth fail 影响（且优先于 daily warn）
+        let geminiRow = zh.serviceTableRow(try XCTUnwrap(tableRep.targetServices.first { $0.id == "gemini" }), in: tableRep)
+        XCTAssertEqual(geminiRow.scopeLabel, "仅网关 · 入口受阻")
+        XCTAssertEqual(geminiRow.scopeTone, "fail")
+        XCTAssertEqual(geminiRow.newConnText, "290ms")
+        XCTAssertEqual(geminiRow.newConnTone, "fast")
+
+        // Antigravity: daily warn + oauth fail 必须优先显示红灯 fail，并保留「账号关联地区待核」
+        let antiRow = zh.serviceTableRow(try XCTUnwrap(tableRep.targetServices.first { $0.id == "antigravity" }), in: tableRep)
+        XCTAssertEqual(antiRow.scopeLabel, "仅网关 · 入口受阻")
+        XCTAssertEqual(antiRow.scopeTone, "fail")
+        XCTAssertEqual(antiRow.regionNote, "账号关联地区待核")
+        XCTAssertFalse(antiRow.regionNoteIsAlert)
+
+        // Codex: 主 API 429 限流（apiStatus=warn, reached=false）必须显示橙色「接口限流」而非灰色「未确认」，并展示地区未列红标
+        let codexRow = zh.serviceTableRow(try XCTUnwrap(tableRep.targetServices.first { $0.id == "codex" }), in: tableRep)
+        XCTAssertEqual(codexRow.scopeLabel, "接口限流")
+        XCTAssertEqual(codexRow.scopeTone, "warn")
+        XCTAssertEqual(codexRow.regionNote, "地区未列入支持名单")
+        XCTAssertTrue(codexRow.regionNoteIsAlert)
+
+        // 干净网关与主 API 慢响应（SLOW_RESPONSE 不得误染为绿灯）
+        var cleanRaw = tableRaw
+        var cleanChecks = try XCTUnwrap(cleanRaw["checks"] as? [[String: Any]])
+        cleanChecks.removeAll { ["google_oauth", "claude_api", "claude_web", "claude_web_safari"].contains($0["id"] as? String ?? "") }
+        cleanChecks.append(contentsOf: [
+            ["id": "google_oauth", "name": "Google OAuth", "layer": "L2", "status": "pass",
+             "summary": "", "details": "", "meta": ["http_status": 200]],
+            ["id": "claude_api", "name": "Claude API", "layer": "L1", "status": "warn",
+             "reason_code": "SLOW_RESPONSE", "summary": "", "details": "", "latency_ms": 2800,
+             "meta": ["http_status": 405]],
+        ])
+        cleanRaw["checks"] = cleanChecks
+        var cleanServices = try XCTUnwrap(cleanRaw["services"] as? [[String: Any]])
+        cleanServices[0]["status"] = "warn"
+        cleanServices[0]["api_status"] = "warn"
+        cleanServices[0]["expected_response"] = true
+        cleanRaw["services"] = cleanServices
+        let cleanRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: cleanRaw))
+
+        let cleanGemini = zh.serviceTableRow(try XCTUnwrap(cleanRep.targetServices.first { $0.id == "gemini" }), in: cleanRep)
+        XCTAssertEqual(cleanGemini.scopeLabel, "仅网关可达")
+        XCTAssertEqual(cleanGemini.scopeTone, "gateway")
+
+        let slowClaude = zh.serviceTableRow(try XCTUnwrap(cleanRep.targetServices.first { $0.id == "claude" }), in: cleanRep)
+        XCTAssertEqual(slowClaude.scopeLabel, "接口可达 · 偏慢")
+        XCTAssertEqual(slowClaude.scopeTone, "warn")
+
+        // 覆盖 API_CHALLENGE(fail)、NETWORK_OFFLINE(unknown)、PROXY_AUTH_REQUIRED、browser-tls fail 质询、
+        // Antigravity 双 warn 严重度排序（限流优先于偏慢）以及 WARM_PROBE_FAILED / WARM_NOT_REUSED
+        var edgeRaw = try fields(report(ipv4: "192.0.2.50"))
+        edgeRaw["verdict"] = "FAIL"
+        var edgeChecks = try XCTUnwrap(edgeRaw["checks"] as? [[String: Any]])
+        edgeChecks.removeAll { ["claude_api", "claude_web", "openai_api"].contains($0["id"] as? String ?? "") }
+        edgeChecks.append(contentsOf: [
+            ["id": "claude_api", "name": "Claude API", "layer": "L1", "status": "fail",
+             "reason_code": "API_CHALLENGE", "summary": "", "details": "", "meta": ["http_status": 403]],
+            ["id": "openai_api", "name": "OpenAI", "layer": "L1", "status": "warn",
+             "reason_code": "NETWORK_OFFLINE", "summary": "", "details": "", "meta": ["error": "NETWORK_OFFLINE"]],
+            ["id": "google_gemini_api", "name": "Gemini", "layer": "L1", "status": "warn",
+             "reason_code": "PROXY_AUTH_REQUIRED", "summary": "", "details": "", "meta": ["http_status": 407]],
+            ["id": "antigravity_api", "name": "Antigravity", "layer": "L1", "status": "pass",
+             "summary": "", "details": "", "meta": ["http_status": 404]],
+            ["id": "antigravity_daily", "name": "Daily", "layer": "L2", "status": "warn",
+             "reason_code": "SLOW_RESPONSE", "summary": "", "details": "", "latency_ms": 3400],
+            ["id": "google_oauth", "name": "OAuth", "layer": "L2", "status": "warn",
+             "reason_code": "SERVICE_RATE_LIMITED", "summary": "", "details": "", "meta": ["http_status": 429]],
+        ])
+        edgeRaw["checks"] = edgeChecks
+        var edgeServices = try XCTUnwrap(edgeRaw["services"] as? [[String: Any]])
+        edgeServices[0]["status"] = "fail"
+        edgeServices[0]["api_status"] = "fail"
+        edgeServices[0]["speed"] = ["score": 80, "metric": "ttfb", "cold_ms": 420,
+                                    "evidence_level": "partial", "reason_codes": ["WARM_PROBE_FAILED"], "cold_tier": "smooth"]
+        edgeServices[1]["target"] = true
+        edgeServices[1]["status"] = "unknown"
+        edgeServices[1]["api_status"] = "unknown"
+        edgeServices[1]["expected_response"] = false
+        edgeServices[1]["speed"] = ["score": 80, "metric": "ttfb", "cold_ms": 510,
+                                    "evidence_level": "partial", "reason_codes": ["WARM_NOT_REUSED"], "cold_tier": "smooth"]
+        var gemProxySvc = edgeServices[1]
+        gemProxySvc["id"] = "gemini"
+        gemProxySvc["title"] = "Gemini"
+        gemProxySvc["probe_scope"] = "gateway"
+        var antiWarnSvc = edgeServices[0]
+        antiWarnSvc["id"] = "antigravity"
+        antiWarnSvc["title"] = "Antigravity"
+        antiWarnSvc["status"] = "warn"
+        antiWarnSvc["api_status"] = "pass"
+        antiWarnSvc["probe_scope"] = "gateway"
+        antiWarnSvc["expected_response"] = true
+        edgeServices.append(contentsOf: [gemProxySvc, antiWarnSvc])
+        edgeRaw["services"] = edgeServices
+        let edgeRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: edgeRaw))
+
+        let chalClaude = zh.serviceTableRow(try XCTUnwrap(edgeRep.targetServices.first { $0.id == "claude" }), in: edgeRep)
+        XCTAssertEqual(chalClaude.scopeLabel, "接口质询")
+        XCTAssertEqual(chalClaude.scopeTone, "fail")
+        XCTAssertEqual(chalClaude.reusedConnText, "失败")
+        XCTAssertEqual(chalClaude.reusedConnTone, "warn")
+
+        let offlineCodex = zh.serviceTableRow(try XCTUnwrap(edgeRep.targetServices.first { $0.id == "codex" }), in: edgeRep)
+        XCTAssertEqual(offlineCodex.scopeLabel, "本地离线")
+        XCTAssertEqual(offlineCodex.scopeTone, "warn")
+        XCTAssertEqual(offlineCodex.reusedConnText, "未复用")
+
+        let authGemini = zh.serviceTableRow(try XCTUnwrap(edgeRep.targetServices.first { $0.id == "gemini" }), in: edgeRep)
+        XCTAssertEqual(authGemini.scopeLabel, "需代理认证")
+        XCTAssertEqual(authGemini.scopeTone, "warn")
+
+        let warnAnti = zh.serviceTableRow(try XCTUnwrap(edgeRep.targetServices.first { $0.id == "antigravity" }), in: edgeRep)
+        XCTAssertEqual(warnAnti.scopeLabel, "仅网关 · 入口限流")
+        XCTAssertEqual(warnAnti.scopeTone, "warn")
+
+        // 离线空 IPv4 不得误报 IPv4 地区待核；未知首库应回退次库网络属性
+        var emptyIPRaw = try fields(report(ipv4: ""))
+        emptyIPRaw["reason_codes"] = ["EGRESS_UNVERIFIED"]
+        emptyIPRaw["ip_type"] = ""
+        emptyIPRaw["risk"] = [
+            "level": "unknown", "observation": "unknown", "evidence_level": "none",
+            "providers_total": 3, "reason_codes": ["EGRESS_UNVERIFIED"],
+            "network_types": ["abuseipdb": "future_unknown_type", "ipqs": "datacenter"],
+        ]
+        let emptyIPRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: emptyIPRaw))
+        XCTAssertNil(zh.egressStatusHint(emptyIPRep))
+        XCTAssertEqual(zh.networkTypePresentation(emptyIPRep).label, "机房特征")
+
+        // 覆盖非慢告警优先于 SLOW_RESPONSE（gateway 5xx + daily slow；非网关 API slow + web 5xx）及 browser-tls fail 态质询
+        var prioRaw = cleanRaw
+        prioRaw["verdict"] = "WARN"
+        var prioChecks = try XCTUnwrap(prioRaw["checks"] as? [[String: Any]])
+        prioChecks.removeAll { ["google_oauth", "claude_web", "claude_web_safari", "openai_api", "openai_web"].contains($0["id"] as? String ?? "") }
+        prioChecks.append(contentsOf: [
+            ["id": "google_oauth", "name": "Google OAuth", "layer": "L2", "status": "warn",
+             "reason_code": "SERVICE_UNAVAILABLE", "summary": "", "details": "", "meta": ["http_status": 503]],
+            ["id": "claude_web", "name": "Claude Web", "layer": "L2", "status": "warn",
+             "reason_code": "SERVICE_UNAVAILABLE", "summary": "", "details": "", "meta": ["http_status": 503]],
+            ["id": "openai_api", "name": "OpenAI", "layer": "L1", "status": "pass",
+             "summary": "", "details": "", "meta": ["http_status": 401]],
+            ["id": "openai_web", "name": "ChatGPT Web", "layer": "L2", "status": "fail",
+             "reason_code": "WEB_CHALLENGE", "client_mode": "browser-tls", "summary": "", "details": "", "meta": ["http_status": 403]],
+        ])
+        prioRaw["checks"] = prioChecks
+        var prioServices = try XCTUnwrap(prioRaw["services"] as? [[String: Any]])
+        if let idx = prioServices.firstIndex(where: { ($0["id"] as? String) == "codex" }) {
+            prioServices[idx]["status"] = "fail"
+            prioServices[idx]["api_status"] = "pass"
+            prioServices[idx]["expected_response"] = true
+        }
+        prioRaw["services"] = prioServices
+        let prioRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: prioRaw))
+
+        let anti5xxRow = zh.serviceTableRow(try XCTUnwrap(prioRep.targetServices.first { $0.id == "antigravity" }), in: prioRep)
+        XCTAssertEqual(anti5xxRow.scopeLabel, "仅网关 · 入口异常")
+        XCTAssertEqual(anti5xxRow.scopeTone, "warn")
+
+        let claude5xxRow = zh.serviceTableRow(try XCTUnwrap(prioRep.targetServices.first { $0.id == "claude" }), in: prioRep)
+        XCTAssertEqual(claude5xxRow.scopeLabel, "接口可达 · 网页异常")
+        XCTAssertEqual(claude5xxRow.scopeTone, "warn")
+
+        let codexFailChalRow = zh.serviceTableRow(try XCTUnwrap(prioRep.targetServices.first { $0.id == "codex" }), in: prioRep)
+        XCTAssertEqual(codexFailChalRow.scopeLabel, "接口可达 · 网页质询")
+        XCTAssertEqual(codexFailChalRow.scopeTone, "fail")
+    }
 }
