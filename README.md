@@ -65,6 +65,7 @@ ip-purity-check --verbose
 ip-purity-check --history
 ip-purity-check --history --verbose
 ip-purity-check --no-cache
+ip-purity-check --detect-clients --json
 ip-purity-check --version
 ```
 

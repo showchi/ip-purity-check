@@ -1456,4 +1456,79 @@ final class ReportV3Tests: XCTestCase {
         let bypassOnlyRep = try CheckerService.decodeReport(JSONSerialization.data(withJSONObject: bypassOnlyRaw))
         XCTAssertEqual(zh.menuBarStatusText(bypassOnlyRep), "2/2")
     }
+
+    @MainActor
+    func testClientInventoryDetectsInstalledCLIsDesktopAppsAndFallsBackCleanly() async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let stub = root.appendingPathComponent("src/ip_purity_check")
+        try manager.createDirectory(at: stub, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        try Data().write(to: stub.appendingPathComponent("__init__.py"))
+        try """
+            import json, sys, os
+            assert sys.argv[1:] == ["--detect-clients", "--json"], sys.argv[1:]
+            assert "ABUSEIPDB_API_KEY" not in os.environ
+            print(json.dumps({
+                "clients": {
+                    "codex": {"cli_installed": False, "cli_command": "codex", "cli_source": None,
+                              "desktop_apps": ["ChatGPT.app", "Codex.app"], "verifiable": False},
+                    "claude": {"cli_installed": True, "cli_command": "claude", "cli_source": "local-bin",
+                               "desktop_apps": ["Claude.app"], "verifiable": True},
+                    "gemini": {"cli_installed": False, "cli_command": "gemini", "cli_source": None,
+                               "desktop_apps": [], "verifiable": False},
+                    "antigravity": {"cli_installed": True, "cli_command": "agy", "cli_source": "nvm",
+                                    "desktop_apps": [], "verifiable": True}
+                }
+            }))
+            """.write(to: stub.appendingPathComponent("__main__.py"), atomically: true, encoding: .utf8)
+
+        let inventory = try CheckerService.detectInstalledClients(repoPath: root.path)
+        XCTAssertEqual(inventory.verifiableClients, [.claude, .antigravity])
+        XCTAssertEqual(inventory.desktopOnlyClients.map(\.client), [.codex])
+        XCTAssertEqual(inventory.desktopOnlyClients.first?.apps, ["ChatGPT.app", "Codex.app"])
+        XCTAssertEqual(inventory.missingClients, [.gemini])
+        XCTAssertEqual(inventory.sourceLabel(for: .claude, en: false), "~/.local/bin")
+        XCTAssertEqual(inventory.sourceLabel(for: .antigravity, en: true), "nvm")
+        XCTAssertEqual(inventory.desktopApps(for: .claude), ["Claude.app"])
+
+        let service = CheckerService(credentials: StoredCredentials())
+        await service.scanInstalledClients(using: { _ in inventory })
+        XCTAssertEqual(service.clientInventory, inventory)
+        XCTAssertFalse(service.clientScanFallback)
+        await service.scanInstalledClients(using: { _ in throw CheckerService.CLIExecutionError.incompatibleReport })
+        XCTAssertNil(service.clientInventory)
+        XCTAssertTrue(service.clientScanFallback)
+
+        // 取消不应触发 fallback 提示；扫描中修改 repoPath 并重扫须自动补跑最新配置
+        await service.scanInstalledClients(using: { _ in inventory })
+        XCTAssertFalse(service.clientScanFallback)
+        await service.scanInstalledClients(using: { _ in throw CancellationError() })
+        XCTAssertFalse(service.clientScanFallback)
+        XCTAssertEqual(service.clientInventory, inventory)
+
+        let originalRepoPath = service.repoPath
+        defer {
+            service.repoPath = originalRepoPath
+            _ = service.saveCredentials(save: { _ in errSecSuccess })
+        }
+        service.repoPath = "/repoA"
+        XCTAssertTrue(service.saveCredentials(save: { _ in errSecSuccess }))
+        var seenRepos: [String] = []
+        await service.scanInstalledClients(using: { repo in
+            seenRepos.append(repo)
+            if seenRepos.count == 1 {
+                XCTAssertTrue(service.isScanningClients)
+                service.repoPath = "/repoB"
+                XCTAssertTrue(service.saveCredentials(save: { _ in errSecSuccess }))
+                await service.scanInstalledClients(using: { _ in XCTFail("re-entrant call must coalesce"); return inventory })
+                return ClientInventory(clients: [:])
+            }
+            return inventory
+        })
+        XCTAssertEqual(seenRepos, ["/repoA", "/repoB"])
+        XCTAssertFalse(service.isScanningClients)
+        XCTAssertFalse(service.clientScanFallback)
+        XCTAssertEqual(service.clientInventory, inventory)
+    }
 }

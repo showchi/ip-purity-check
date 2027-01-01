@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .models import ALL_TARGET_SERVICES, ClientCheck
 from .system_proxy import SystemProxyConfig, system_proxy_no_proxy_entries
@@ -29,6 +31,13 @@ _CLIENTS = {
                     "--output-format", "json", "-p"),
 }
 _STATUSES = ("verified", "missing", "timeout", "failed", "unexpected", "unavailable")
+_DESKTOP_APPS: Dict[str, Tuple[str, ...]] = {
+    "codex": ("ChatGPT.app", "Codex.app"),
+    "claude": ("Claude.app",),
+    "gemini": (),
+    "antigravity": ("Antigravity.app",),
+}
+_MAX_NVM_VERSIONS = 16
 
 
 def parse_client_checks(raw: Any) -> Dict[str, ClientCheck]:
@@ -88,13 +97,54 @@ def _matches(name: str, raw: bytes, expected: str) -> bool:
         return False
 
 
-def _resolve_client(binary: str) -> Tuple[str, str, str]:
+def _nvm_version_sort_key(entry: Path) -> Tuple[int, int, int, int, str]:
+    match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", entry.name)
+    if not match:
+        return (0, 0, 0, 0, entry.name)
+    return (1, int(match.group(1)), int(match.group(2)), int(match.group(3)), entry.name)
+
+
+def _standard_cli_dirs() -> List[Tuple[str, str]]:
+    """补齐 Finder / 登录项启动 GUI 时常见但不在默认 PATH 内的 CLI 安装目录。"""
+    if os.name != "posix":
+        return []
+    home = Path.home()
+    candidates: List[Tuple[str, str]] = [
+        ("homebrew", "/opt/homebrew/bin"),
+        ("usr-local", "/usr/local/bin"),
+        ("local-bin", str(home / ".local" / "bin")),
+        ("npm-global", str(home / ".npm-global" / "bin")),
+        ("volta", str(home / ".volta" / "bin")),
+        ("asdf", str(home / ".asdf" / "shims")),
+        ("mise", str(home / ".mise" / "shims")),
+        ("bun", str(home / ".bun" / "bin")),
+        ("antigravity", str(home / ".antigravity" / "antigravity" / "bin")),
+    ]
+    nvm_dir = home / ".nvm" / "versions" / "node"
+    try:
+        if nvm_dir.is_dir():
+            versions = sorted(
+                (entry for entry in nvm_dir.iterdir() if entry.is_dir()),
+                key=_nvm_version_sort_key,
+                reverse=True,
+            )[:_MAX_NVM_VERSIONS]
+            for entry in versions:
+                candidates.append(("nvm", str(entry / "bin")))
+    except OSError:
+        pass
+    return [(label, directory) for label, directory in candidates if os.path.isabs(directory) and os.path.isdir(directory)]
+
+
+def _resolve_client_with_source(binary: str) -> Tuple[str, str, str, str]:
     cwd = Path.cwd().resolve()
     home = Path.home().resolve()
     root = next((directory for directory in (cwd, *cwd.parents) if (directory / ".git").exists()), cwd)
 
     def outside_project(candidate: str, *, is_dir: bool = False) -> bool:
-        resolved = Path(candidate).resolve()
+        try:
+            resolved = Path(candidate).resolve()
+        except (OSError, RuntimeError):
+            return False
         if root == home or root.parent == root:
             if cwd != root:
                 return resolved != root and resolved != cwd and cwd not in resolved.parents
@@ -103,16 +153,79 @@ def _resolve_client(binary: str) -> Tuple[str, str, str]:
             return resolved not in (root, cwd) and resolved.parent != cwd
         return resolved != root and root not in resolved.parents
 
-    paths = [p for p in os.get_exec_path() if os.path.isabs(p) and outside_project(p, is_dir=True)]
+    labeled_dirs: List[Tuple[str, str]] = []
+    seen_dirs = set()
+
+    def add_dir(label: str, directory: str) -> None:
+        if not os.path.isabs(directory) or not outside_project(directory, is_dir=True):
+            return
+        norm = os.path.normpath(directory)
+        if norm in seen_dirs:
+            return
+        seen_dirs.add(norm)
+        labeled_dirs.append((label, directory))
+
+    for directory in os.get_exec_path():
+        add_dir("path", directory)
+    for label, directory in _standard_cli_dirs():
+        add_dir(label, directory)
+
+    # 给子进程提供完整安全 PATH，确保 nvm/npm 安装的 #!/usr/bin/env node 脚本可找到解释器。
+    exec_path = os.pathsep.join(directory for _, directory in labeled_dirs)
     temp_root = next((p for p in (tempfile.gettempdir(), "/private/tmp", "/tmp")
                       if os.path.isabs(p) and os.path.isdir(p) and outside_project(p, is_dir=True)), "")
     if not temp_root:
         raise OSError("没有可用的工作区外临时目录")
-    for directory in paths:
+    for label, directory in labeled_dirs:
         candidate = shutil.which(binary, path=directory)
         if candidate and os.path.isabs(candidate) and outside_project(candidate):
-            return candidate, os.pathsep.join(paths), temp_root
-    return "", "", temp_root
+            if label == "path":
+                norm = os.path.normpath(directory)
+                if norm == "/opt/homebrew/bin":
+                    label = "homebrew"
+                elif norm == "/usr/local/bin":
+                    label = "usr-local"
+                elif norm == os.path.normpath(str(home / ".local" / "bin")):
+                    label = "local-bin"
+            return candidate, exec_path, temp_root, label
+    return "", "", temp_root, ""
+
+
+def _resolve_client(binary: str) -> Tuple[str, str, str]:
+    path, paths, temp_root, _ = _resolve_client_with_source(binary)
+    return path, paths, temp_root
+
+
+def _detect_desktop_apps(service: str) -> List[str]:
+    names = _DESKTOP_APPS.get(service, ())
+    if not names or os.name != "posix" or sys.platform != "darwin":
+        return []
+    roots = (Path("/Applications"), Path.home() / "Applications")
+    found: List[str] = []
+    for app_name in names:
+        if any((root / app_name).is_dir() for root in roots):
+            found.append(app_name)
+    return found
+
+
+def detect_installed_clients() -> Dict[str, Any]:
+    """只读探测本机已安装的 CLI 与常见 macOS 桌面端，不联网、不启动客户端、不暴露绝对家目录路径。"""
+    clients: Dict[str, Dict[str, Any]] = {}
+    for service in ALL_TARGET_SERVICES:
+        binary = _CLIENTS[service][0]
+        try:
+            path, _, _, source = _resolve_client_with_source(binary)
+        except (OSError, RuntimeError):
+            path, source = "", ""
+        desktop_apps = _detect_desktop_apps(service)
+        clients[service] = {
+            "cli_installed": bool(path),
+            "cli_command": binary,
+            "cli_source": source if path else None,
+            "desktop_apps": desktop_apps,
+            "verifiable": bool(path),
+        }
+    return {"clients": clients}
 
 
 def _stop(process: subprocess.Popen) -> None:

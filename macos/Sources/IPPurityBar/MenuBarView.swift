@@ -68,10 +68,22 @@ struct MenuBarView: View {
             case .verification:
                 pageHeader(l.en ? "Client check" : "客户端实测")
                 ScrollView {
-                    ClientVerificationView(l: l, busy: !service.canStartVerification) { batch in
+                    ClientVerificationView(
+                        l: l,
+                        busy: !service.canStartVerification,
+                        inventory: service.clientInventory,
+                        isScanning: service.isScanningClients,
+                        scanFallback: service.clientScanFallback,
+                        rescan: { Task { await service.scanInstalledClients() } }
+                    ) { batch in
                         guard service.startVerification(batch) else { return false }
                         page = .overview
                         return true
+                    }
+                    .task {
+                        if service.clientInventory == nil {
+                            await service.scanInstalledClients()
+                        }
                     }
                 }
             case .details:

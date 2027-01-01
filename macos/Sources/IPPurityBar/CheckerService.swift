@@ -43,6 +43,9 @@ final class CheckerService: ObservableObject {
     private(set) var usedManualProxy = false
     @Published var isChecking = false
     @Published private(set) var isVerifying = false
+    @Published private(set) var clientInventory: ClientInventory?
+    @Published private(set) var isScanningClients = false
+    @Published private(set) var clientScanFallback = false
     @Published private(set) var activeError: BannerError?
     @Published var lastUpdated: Date?
     @Published var history: [HistorySnapshot] = []
@@ -150,6 +153,9 @@ final class CheckerService: ObservableObject {
         usedManualProxy = false
         report = nil
         lastUpdated = nil
+        clientInventory = nil
+        clientScanFallback = false
+        if isScanningClients { pendingClientScan = true }
         copyResetTask?.cancel()
         copyResetTask = nil
         copiedIP = false
@@ -158,6 +164,7 @@ final class CheckerService: ObservableObject {
     private var copyResetTask: Task<Void, Never>?
     private var timer: Timer?
     private var timerID = UUID()
+    private var pendingClientScan = false
     private let maxHistory = 1000
     private let historyRetentionDays = 30
     private var keychainLoaded = true
@@ -581,6 +588,93 @@ final class CheckerService: ObservableObject {
     }
 
     var canStartVerification: Bool { report?.isV3 == true && !isChecking && pendingCheck == nil }
+
+    func scanInstalledClients(
+        using scanner: ((String) async throws -> ClientInventory)? = nil
+    ) async {
+        if isScanningClients {
+            pendingClientScan = true
+            return
+        }
+        isScanningClients = true
+        defer { isScanningClients = false }
+        repeat {
+            pendingClientScan = false
+            clientScanFallback = false
+            let repo = configuration.repoPath
+            do {
+                let result: ClientInventory
+                if let scanner {
+                    result = try await scanner(repo)
+                } else {
+                    result = try await Task.detached(priority: .userInitiated) {
+                        try Self.detectInstalledClients(repoPath: repo)
+                    }.value
+                }
+                if repo != configuration.repoPath {
+                    pendingClientScan = true
+                    continue
+                }
+                clientInventory = result
+            } catch is CancellationError {
+                if repo != configuration.repoPath {
+                    pendingClientScan = true
+                    continue
+                }
+            } catch {
+                if repo != configuration.repoPath {
+                    pendingClientScan = true
+                    continue
+                }
+                clientInventory = nil
+                clientScanFallback = true
+            }
+        } while pendingClientScan
+    }
+
+    nonisolated static func detectInstalledClients(repoPath: String) throws -> ClientInventory {
+        let fm = FileManager.default
+        let process = Process()
+        var env = ProcessInfo.processInfo.environment
+        // 只读扫描剥离风险库密钥与代理凭据，不向子进程暴露无关敏感环境。
+        for key in ["ABUSEIPDB_API_KEY", "IPQS_API_KEY", "SCAMALYTICS_API_KEY", "SCAMALYTICS_API_URL", "SPUR_TOKEN",
+                    "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+                    "NO_PROXY", "no_proxy"] {
+            env.removeValue(forKey: key)
+        }
+        let extraPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        let currentPath = env["PATH"] ?? ""
+        let merged = (extraPaths + currentPath.split(separator: ":").map(String.init))
+        env["PATH"] = Array(NSOrderedSet(array: merged)).compactMap { $0 as? String }.joined(separator: ":")
+
+        let trimmedRepo = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let repoModulePath = (trimmedRepo as NSString).appendingPathComponent("src/ip_purity_check/__main__.py")
+        let bundledResourcesURL = Bundle.main.resourceURL
+        let bundledModulePath = bundledResourcesURL?.appendingPathComponent("ip_purity_check/__main__.py").path ?? ""
+
+        if !trimmedRepo.isEmpty && fm.fileExists(atPath: repoModulePath) {
+            process.executableURL = URL(fileURLWithPath: findPython())
+            process.currentDirectoryURL = URL(fileURLWithPath: trimmedRepo)
+            env["PYTHONPATH"] = (trimmedRepo as NSString).appendingPathComponent("src")
+            process.arguments = ["-m", "ip_purity_check", "--detect-clients", "--json"]
+        } else if let cliPath = findExecutable(named: "ip-purity-check", in: env["PATH"] ?? "") {
+            process.executableURL = URL(fileURLWithPath: cliPath)
+            process.arguments = ["--detect-clients", "--json"]
+        } else if let resURL = bundledResourcesURL, fm.fileExists(atPath: bundledModulePath) {
+            process.executableURL = URL(fileURLWithPath: findPython())
+            env["PYTHONPATH"] = resURL.path
+            process.arguments = ["-m", "ip_purity_check", "--detect-clients", "--json"]
+        } else {
+            throw CLIExecutionError.cliNotFound
+        }
+
+        process.environment = env
+        let (outData, _) = try ProcessRunner.run(process, timeout: 10)
+        guard process.terminationStatus == 0, !outData.isEmpty else {
+            throw CLIExecutionError.incompatibleReport
+        }
+        return try JSONDecoder().decode(ClientInventory.self, from: outData)
+    }
 
     /// Reserve the slot synchronously, before closing the confirmation page.
     func startVerification(_ selected: Set<VerificationClient>) -> Bool {

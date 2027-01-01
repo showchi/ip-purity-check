@@ -28,7 +28,7 @@ from http.client import IncompleteRead
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
-from .client_checks import parse_client_checks, verify_clients
+from .client_checks import detect_installed_clients, parse_client_checks, verify_clients
 from .evidence import (
     IP_SOURCES,
     classify_ip_type,
@@ -3100,11 +3100,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--verbose", action="store_true",
                         help="展开风险库、连接诊断和补检链接，配合 --history 查看逐端点统计，单独使用不记录历史")
     parser.add_argument("--spur", action="store_true", help="使用环境变量 SPUR_TOKEN 查询一次出口网络属性，可能消耗额度")
+    parser.add_argument("--detect-clients", action="store_true",
+                        help="只读探测本机已安装的 CLI 与常见 macOS 桌面端（不联网、不启动客户端、不消耗额度）")
     parser.add_argument("--verify", metavar="SERVICES", action="append",
                         help="仅实测点名的本机客户端（如 codex,claude），每项限时 45 秒。会发送短提示词，可能计费")
     parser.add_argument("--recompute", action="store_true", help="从 stdin 读取 JSON 报告并离线重算，不执行客户端或读写历史")
     parser.add_argument("--no-color", action="store_true", help="禁用终端颜色")
     args = parser.parse_args(argv)
+    if args.detect_clients:
+        if (args.services is not None or args.recompute or args.verify is not None
+                or args.history or args.spur or args.schema_version is not None):
+            parser.error("--detect-clients 不能与 --services、--recompute、--verify、--history、--spur 或 --schema-version 同时使用")
+        inventory = detect_installed_clients()
+        if args.json:
+            print(json.dumps(inventory, ensure_ascii=False, indent=2))
+        else:
+            print("本机客户端安装情况（只读探测，未启动任何客户端）：")
+            for svc, info in inventory["clients"].items():
+                title = SERVICE_ENDPOINTS_MAP[svc]["title"]
+                if info["cli_installed"]:
+                    src = f" [{info['cli_source']}]" if info.get("cli_source") else ""
+                    line = f"  - {title}: CLI 已安装 ({info['cli_command']}{src})"
+                else:
+                    line = f"  - {title}: CLI 未检测到 ({info['cli_command']})"
+                if info.get("desktop_apps"):
+                    line += f" · 桌面端: {', '.join(info['desktop_apps'])}"
+                print(line)
+        return 0
     if args.spur and (args.recompute or args.schema_version == 2):
         parser.error("--spur 仅支持实时 v3 检测")
     if args.verify is not None and (args.recompute or args.schema_version == 2 or len(args.verify) != 1

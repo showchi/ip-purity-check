@@ -28,11 +28,13 @@ class ClientChecksTests(TestCase):
             try:
                 os.chdir(project)
                 with patch.dict(os.environ, {"PATH": os.pathsep.join([str(tools), root])}, clear=True), \
+                        patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]), \
                         patch("subprocess.Popen", side_effect=AssertionError):
                     self.assertEqual(verify_clients(("codex",), "", True)["codex"].status, "missing")
                 (Path(root) / ".git").mkdir()
                 with patch("pathlib.Path.home", return_value=Path(root)), \
                         patch.dict(os.environ, {"PATH": str(tools)}, clear=True), \
+                        patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]), \
                         patch("subprocess.Popen", side_effect=AssertionError):
                     self.assertEqual(verify_clients(("codex",), "", True)["codex"].status, "missing")
             finally:
@@ -55,7 +57,8 @@ class ClientChecksTests(TestCase):
             try:
                 os.chdir(fake_home)
                 with patch("pathlib.Path.home", return_value=fake_home), \
-                        patch.dict(os.environ, {"PATH": os.pathsep.join([str(fake_home), str(user_bin)])}, clear=True):
+                        patch.dict(os.environ, {"PATH": os.pathsep.join([str(fake_home), str(user_bin)])}, clear=True), \
+                        patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]):
                     found, exec_path, temp_root = _resolve_client("codex")
                     self.assertEqual(Path(found).resolve(), good)
                     self.assertEqual(exec_path, str(user_bin))
@@ -63,7 +66,8 @@ class ClientChecksTests(TestCase):
                     blocked, _, _ = _resolve_client("claude")
                     self.assertEqual(blocked, "")
                 os.chdir(os.path.sep)
-                with patch.dict(os.environ, {"PATH": os.pathsep.join(["/", "/bin", "/usr/bin"])}, clear=True):
+                with patch.dict(os.environ, {"PATH": os.pathsep.join(["/", "/bin", "/usr/bin"])}, clear=True), \
+                        patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]):
                     found_sh, root_path, root_temp = _resolve_client("sh")
                     self.assertTrue(found_sh.endswith("/sh"))
                     self.assertIn("/bin", root_path.split(os.pathsep))
@@ -74,7 +78,8 @@ class ClientChecksTests(TestCase):
 
     def test_no_client_no_false_success_and_no_probe_overrides(self):
         from ip_purity_check.client_checks import verify_clients
-        with patch.dict(os.environ, {"PATH": ""}, clear=True):
+        with patch.dict(os.environ, {"PATH": ""}, clear=True), \
+                patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]):
             results = verify_clients(("codex",), "", True)
         self.assertEqual(results["codex"].status, "missing")
         data = sample("US")
@@ -173,6 +178,7 @@ print('sensitive-message', file=sys.stderr)
                         patch.object(cli, "read_macos_system_proxy", return_value=cli.SystemProxyConfig()), \
                         patch.object(cli, "run_all_checks",
                                   side_effect=lambda **kw: cli.recompute_report_from_dict(sample("US"))), \
+                        patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]), \
                         patch.dict(os.environ, {"PATH": path, "ABUSEIPDB_API_KEY": "private"}, clear=True):
                     self.assertEqual(cli.main(["--json", *args]), 0)
                 self.assertNotIn("sensitive-message", output.getvalue())
@@ -224,7 +230,8 @@ print(json.dumps(dict(type="turn.completed")))
                 socks_proxy="socks5h://127.0.0.1:1080",
                 exceptions=("127.0.0.1", "localhost", "*.local", "169.254/16", "[::1]", "<local>"),
             )
-            with patch.dict(os.environ, {"PATH": path, "NO_PROXY": "corp.internal"}, clear=True):
+            with patch.dict(os.environ, {"PATH": path, "NO_PROXY": "corp.internal"}, clear=True), \
+                    patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]):
                 res = client_checks.verify_clients(("codex",), split_sys.https_proxy, False, system_proxy=split_sys)
             self.assertEqual(res["codex"].status, "verified")
             env_seen = json.loads(captured.read_text())
@@ -239,7 +246,8 @@ print(json.dumps(dict(type="turn.completed")))
                 https_proxy="http://127.0.0.1:8443",
                 exceptions=("127.0.0.1",),
             )
-            with patch.dict(os.environ, {"PATH": path}, clear=True):
+            with patch.dict(os.environ, {"PATH": path}, clear=True), \
+                    patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]):
                 res = client_checks.verify_clients(("codex",), https_only.https_proxy, False, system_proxy=https_only)
             self.assertEqual(res["codex"].status, "verified")
             env_https = json.loads(captured.read_text())
@@ -259,7 +267,145 @@ for _ in range(40):
 time.sleep(30)
 """)
             flood.chmod(0o700)
-            with patch.dict(os.environ, {"PATH": path}, clear=True):
+            with patch.dict(os.environ, {"PATH": path}, clear=True), \
+                    patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]):
                 flood_res = client_checks.verify_clients(("gemini",), "", True)
             self.assertEqual(flood_res["gemini"].status, "unexpected")
             self.assertLess(flood_res["gemini"].elapsed_ms, 5000)
+
+    def test_detect_installed_clients_uses_standard_dirs_and_allowlisted_desktop_apps(self):
+        from ip_purity_check import client_checks
+        with TemporaryDirectory() as root:
+            fake_home = Path(root).resolve()
+            local_bin = fake_home / ".local" / "bin"
+            nvm_bin = fake_home / ".nvm" / "versions" / "node" / "v22.0.0" / "bin"
+            sys_apps = fake_home / "sys_apps"
+            user_apps = fake_home / "Applications"
+            for directory in (local_bin, nvm_bin, sys_apps / "ChatGPT.app", sys_apps / "Other.app", user_apps / "Claude.app"):
+                directory.mkdir(parents=True)
+            claude_bin = local_bin / "claude"
+            claude_bin.write_text("#!/bin/sh\nexit 0\n")
+            claude_bin.chmod(0o700)
+            codex_bin = nvm_bin / "codex"
+            codex_bin.write_text("#!/bin/sh\nexit 0\n")
+            codex_bin.chmod(0o700)
+            # PATH 优先于标准扩展目录
+            path_dir = fake_home / "custom_path"
+            path_dir.mkdir()
+            path_codex = path_dir / "codex"
+            path_codex.write_text("#!/bin/sh\nexit 0\n")
+            path_codex.chmod(0o700)
+
+            real_detect_apps = client_checks._detect_desktop_apps
+
+            def fake_desktop_apps(service):
+                names = client_checks._DESKTOP_APPS.get(service, ())
+                return [n for n in names if (sys_apps / n).is_dir() or (user_apps / n).is_dir()]
+
+            with patch("pathlib.Path.home", return_value=fake_home), \
+                    patch.dict(os.environ, {"PATH": ""}, clear=True), \
+                    patch.object(client_checks, "_standard_cli_dirs",
+                                 return_value=[("local-bin", str(local_bin)), ("nvm", str(nvm_bin))]), \
+                    patch.object(client_checks, "_detect_desktop_apps", side_effect=fake_desktop_apps), \
+                    patch("subprocess.Popen", side_effect=AssertionError):
+                found, exec_path, _, source = client_checks._resolve_client_with_source("codex")
+                self.assertEqual(Path(found).resolve(), codex_bin)
+                self.assertEqual(source, "nvm")
+                self.assertIn(str(nvm_bin), exec_path.split(os.pathsep))
+                inventory = client_checks.detect_installed_clients()
+
+            self.assertEqual(set(inventory["clients"].keys()), {"codex", "claude", "gemini", "antigravity"})
+            self.assertEqual(inventory["clients"]["codex"], {
+                "cli_installed": True, "cli_command": "codex", "cli_source": "nvm",
+                "desktop_apps": ["ChatGPT.app"], "verifiable": True,
+            })
+            self.assertEqual(inventory["clients"]["claude"], {
+                "cli_installed": True, "cli_command": "claude", "cli_source": "local-bin",
+                "desktop_apps": ["Claude.app"], "verifiable": True,
+            })
+            self.assertEqual(inventory["clients"]["gemini"], {
+                "cli_installed": False, "cli_command": "gemini", "cli_source": None,
+                "desktop_apps": [], "verifiable": False,
+            })
+            # 确认序列化输出不泄漏用户家目录绝对路径
+            self.assertNotIn(str(fake_home), json.dumps(inventory))
+
+            # PATH 中存在同名命令时优先使用 PATH
+            with patch("pathlib.Path.home", return_value=fake_home), \
+                    patch.dict(os.environ, {"PATH": str(path_dir)}, clear=True), \
+                    patch.object(client_checks, "_standard_cli_dirs", return_value=[("nvm", str(nvm_bin))]):
+                found, _, _, source = client_checks._resolve_client_with_source("codex")
+                self.assertEqual(Path(found).resolve(), path_codex)
+                self.assertEqual(source, "path")
+
+            # 非 macOS 平台跳过桌面端扫描
+            with patch.object(sys, "platform", "linux"):
+                self.assertEqual(real_detect_apps("codex"), [])
+
+    def test_detect_clients_cli_is_read_only_and_rejects_incompatible_flags(self):
+        fake_inventory = {
+            "clients": {
+                "codex": {"cli_installed": False, "cli_command": "codex", "cli_source": None,
+                          "desktop_apps": ["ChatGPT.app"], "verifiable": False},
+                "claude": {"cli_installed": True, "cli_command": "claude", "cli_source": "local-bin",
+                           "desktop_apps": [], "verifiable": True},
+                "gemini": {"cli_installed": False, "cli_command": "gemini", "cli_source": None,
+                           "desktop_apps": [], "verifiable": False},
+                "antigravity": {"cli_installed": False, "cli_command": "agy", "cli_source": None,
+                                "desktop_apps": [], "verifiable": False},
+            }
+        }
+        with patch.object(cli, "detect_installed_clients", return_value=fake_inventory), \
+                patch.object(cli, "load_local_env", side_effect=AssertionError), \
+                patch.object(cli, "run_all_checks", side_effect=AssertionError), \
+                patch.object(cli, "verify_clients", side_effect=AssertionError), \
+                patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(cli.main(["--detect-clients", "--json"]), 0)
+            self.assertEqual(json.loads(out.getvalue()), fake_inventory)
+        with patch.object(cli, "detect_installed_clients", return_value=fake_inventory), \
+                patch("sys.stdout", io.StringIO()) as text_out:
+            self.assertEqual(cli.main(["--detect-clients"]), 0)
+            rendered = text_out.getvalue()
+            self.assertIn("Claude: CLI 已安装 (claude [local-bin])", rendered)
+            self.assertIn("ChatGPT.app", rendered)
+        for bad in (["--detect-clients", "--services", "codex"],
+                    ["--detect-clients", "--services", ""],
+                    ["--detect-clients", "--services", "invalid"],
+                    ["--detect-clients", "--verify", "claude"],
+                    ["--detect-clients", "--recompute"],
+                    ["--detect-clients", "--history"],
+                    ["--detect-clients", "--spur"],
+                    ["--detect-clients", "--schema-version", "2"]):
+            with self.subTest(bad=bad), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                cli.main(bad)
+
+    def test_nvm_versions_sort_numerically_and_symlink_loop_is_contained(self):
+        from ip_purity_check import client_checks
+        with TemporaryDirectory() as root:
+            fake_home = Path(root).resolve()
+            nvm_root = fake_home / ".nvm" / "versions" / "node"
+            for name in ("v9.11.2", "v22.9.0", "v22.10.0", "custom"):
+                (nvm_root / name / "bin").mkdir(parents=True)
+            # 构造符号链接循环目录（Python 3.9 下 resolve() 抛 RuntimeError）
+            loop_a = fake_home / "loop_a"
+            loop_b = fake_home / "loop_b"
+            os.symlink(loop_b, loop_a)
+            os.symlink(loop_a, loop_b)
+            with patch("pathlib.Path.home", return_value=fake_home), \
+                    patch.dict(os.environ, {"PATH": str(loop_a)}, clear=True):
+                nvm_dirs = [d for label, d in client_checks._standard_cli_dirs() if label == "nvm"]
+                self.assertEqual(
+                    [Path(d).parent.name for d in nvm_dirs],
+                    ["v22.10.0", "v22.9.0", "v9.11.2", "custom"],
+                )
+            with patch("pathlib.Path.home", return_value=fake_home), \
+                    patch.dict(os.environ, {"PATH": str(loop_a)}, clear=True), \
+                    patch.object(client_checks, "_standard_cli_dirs", return_value=[]):
+                found, _, _, source = client_checks._resolve_client_with_source("codex")
+                self.assertEqual((found, source), ("", ""))
+                inventory = client_checks.detect_installed_clients()
+                self.assertFalse(inventory["clients"]["codex"]["verifiable"])
+            with patch.object(client_checks, "_resolve_client_with_source", side_effect=RuntimeError("Symlink loop")), \
+                    patch.object(client_checks, "_detect_desktop_apps", return_value=[]):
+                inventory = client_checks.detect_installed_clients()
+                self.assertFalse(any(info["verifiable"] for info in inventory["clients"].values()))
