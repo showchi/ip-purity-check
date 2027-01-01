@@ -6,6 +6,7 @@ APP_NAME="IPPurityBar"
 BUILD_DIR="$SCRIPT_DIR/.build/release"
 DIST_DIR="$SCRIPT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
+APP_VERSION="$(PYTHONPATH="$SCRIPT_DIR/../src" python3 -c 'import ip_purity_check; print(ip_purity_check.__version__)')"
 
 echo "1/4 编译 $APP_NAME (release)..."
 cd "$SCRIPT_DIR"
@@ -22,7 +23,7 @@ if [ -f "$SCRIPT_DIR/Resources/AppIcon.icns" ]; then
   cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
-cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -34,9 +35,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>local.ip-purity-check.bar</string>
   <key>CFBundleVersion</key>
-  <string>0.3.4</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.4</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleExecutable</key>
   <string>IPPurityBar</string>
   <key>CFBundleIconFile</key>
@@ -60,7 +61,7 @@ fi
 echo "3/4 组装 $APP_BUNDLE 完成"
 
 DMG_STAGE="$DIST_DIR/.dmg-stage"
-DMG_PATH="$DIST_DIR/$APP_NAME-0.2.6.dmg"
+DMG_PATH="$DIST_DIR/$APP_NAME-$APP_VERSION.dmg"
 
 echo "4/4 打包 $DMG_PATH..."
 rm -rf "$DMG_STAGE" "$DMG_PATH"
