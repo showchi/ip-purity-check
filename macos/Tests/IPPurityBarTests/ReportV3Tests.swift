@@ -637,7 +637,7 @@ final class ReportV3Tests: XCTestCase {
         XCTAssertTrue(en.readinessNotes(input).contains { $0.contains("local client version") })
         XCTAssertEqual(zh.clientCheckLabel("missing"), "未找到客户端")
         XCTAssertEqual(en.clientCheckLabel("timeout"), "Client timed out")
-        XCTAssertEqual(en.warmFailure("PROXY_AUTH_REQUIRED"), "Warm proxy auth required")
+        XCTAssertEqual(en.warmFailure("PROXY_AUTH_REQUIRED"), "Reused proxy auth required")
         XCTAssertTrue(en.riskFacts(input).contains("1 report in 90 days (confidence 55)"))
         XCTAssertTrue(en.riskFacts(input).contains("IPQS 0/100 (recent_abuse)"))
         XCTAssertTrue(zh.networkContext(input).contains("SPUR_TOKEN"))

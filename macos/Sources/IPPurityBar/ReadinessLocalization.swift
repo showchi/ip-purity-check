@@ -535,13 +535,13 @@ extension L10n {
 
     func warmFailure(_ reason: String) -> String {
         switch reason {
-        case "API_ACCESS_DENIED": return en ? "Warm access denied" : "热连访问受阻"
-        case "API_CHALLENGE": return en ? "Warm challenge" : "热连触发质询"
-        case "SERVICE_RATE_LIMITED": return en ? "Warm rate limit" : "热连限流"
-        case "SERVICE_UNAVAILABLE": return en ? "Warm service error" : "热连服务异常"
-        case "PROXY_AUTH_REQUIRED": return en ? "Warm proxy auth required" : "热连需代理认证"
-        case "API_TIMEOUT", "CONNECT_TIMEOUT": return en ? "Warm timeout" : "热连超时"
-        default: return en ? "Warm probe failed" : "热连探测失败"
+        case "API_ACCESS_DENIED": return en ? "Reused access denied" : "复用访问受阻"
+        case "API_CHALLENGE": return en ? "Reused challenge" : "复用触发质询"
+        case "SERVICE_RATE_LIMITED": return en ? "Reused rate limit" : "复用限流"
+        case "SERVICE_UNAVAILABLE": return en ? "Reused service error" : "复用服务异常"
+        case "PROXY_AUTH_REQUIRED": return en ? "Reused proxy auth required" : "复用需代理认证"
+        case "API_TIMEOUT", "CONNECT_TIMEOUT": return en ? "Reused timeout" : "复用超时"
+        default: return en ? "Reuse probe failed" : "复用探测失败"
         }
     }
 

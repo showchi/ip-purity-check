@@ -68,7 +68,7 @@ struct ReadinessView: View {
                     .font(.headline)
                     .fixedSize()
                 Spacer(minLength: 0)
-                if let agent = l.agentSummary(report) {
+                if report.usage?["agent"]?.code != "responded", let agent = l.agentSummary(report) {
                     Text("Agent · " + agent)
                         .font(.subheadline)
                         .multilineTextAlignment(.trailing)

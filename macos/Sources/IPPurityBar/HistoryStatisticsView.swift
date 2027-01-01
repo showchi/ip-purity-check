@@ -146,102 +146,196 @@ extension L10n {
 struct HistoryStatisticsView: View {
     let stats: HistoryStatistics
     let l: L10n
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var dateStyle: Date.FormatStyle {
+        Date.FormatStyle.dateTime.month().day().hour().minute()
+            .locale(Locale(identifier: l.en ? "en_US" : "zh_CN"))
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            let style = Date.FormatStyle.dateTime.month().day().hour().minute()
-                .locale(Locale(identifier: l.en ? "en_US" : "zh_CN"))
-            let start = stats.ipStart.formatted(style)
-            let period = l.historySpan(stats) ?? (l.en ? "Since \(start)" : "始于 \(start)")
-            let count = l.en ? "Current IP · \(stats.ipCount) \(stats.ipCount == 1 ? "run" : "runs")" : "当前 IP \(stats.ipCount) 次"
-            Text((l.en ? "Last 30 days · " : "近 30 天 · ") + "\(count) · \(period)")
-                .fontWeight(.medium)
-            let ip = changes(stats.ipChanges, stats.pathCount)
-            let asn = changes(stats.asnChanges, stats.asnObservations)
-            let country = changes(stats.countryChanges, stats.countryObservations)
-            let location = stats.geoStreak > 0 && stats.countryObservations < 2 ? ""
-                : (l.en ? " · Country \(country)" : " · 国家 \(country)")
-            Text((l.en ? "Same settings · \(stats.pathCount) runs · Changes   IP \(ip) · ASN \(asn)"
-                       : "同配置 \(stats.pathCount) 次 · 出口变化   IP \(ip) · ASN \(asn)") + location)
+        VStack(alignment: .leading, spacing: 8) {
+            stabilityCard
+            responseCard
+            serviceHistoryCard
+            if !stats.rows.isEmpty {
+                DisclosureGroup(l.en ? "All endpoints · Last 30 days" : "全部端点明细 · 近 30 天") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        let range = [stats.ipStart, stats.last].map { $0.formatted(dateStyle) }.joined(separator: " – ")
+                        Text((l.en ? "Current IP · " : "当前 IP · ") + range
+                             + (l.en ? " · Rates and P95 require 20 samples per group." : " · 各项满 20 个样本显示百分比或 P95。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        endpointDetails
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .panelBackground()
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func kvRow(_ title: String, _ value: String, help: String? = nil) -> some View {
+        let row = HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .foregroundStyle(.secondary)
+                .frame(width: l.en ? 92 : 70, alignment: .leading)
+            Text(value)
+                .monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        return Group {
+            if let help { row.help(help) } else { row }
+        }
+    }
+
+    private var stabilityCard: some View {
+        let start = stats.ipStart.formatted(dateStyle)
+        let period = l.historySpan(stats) ?? (l.en ? "Since \(start)" : "始于 \(start)")
+        let countText = l.en
+            ? "\(stats.ipCount) \(stats.ipCount == 1 ? "run" : "runs") · \(period)"
+            : "\(stats.ipCount) 次 · \(period)"
+        let ip = changes(stats.ipChanges, stats.pathCount)
+        let asn = changes(stats.asnChanges, stats.asnObservations)
+        let country = changes(stats.countryChanges, stats.countryObservations)
+        let locationSuffix = stats.geoStreak > 0 && stats.countryObservations < 2 ? ""
+            : (l.en ? " · Country \(country)" : " · 国家 \(country)")
+        let changesText = (l.en ? "IP \(ip) · ASN \(asn)" : "IP \(ip) · ASN \(asn)") + locationSuffix
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(l.en ? "Egress stability" : "出口稳定性")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(l.en ? "Last 30 days" : "近 30 天")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            kvRow(l.en ? "Current IP" : "当前 IP", countText)
+            kvRow(l.en ? "Changes" : "同配置变化", changesText,
+                  help: l.en ? "\(stats.pathCount) comparable runs on the same configuration"
+                             : "按同一配置比较，共 \(stats.pathCount) 次可比观测")
             if stats.ipChanges == 0 && stats.asnChanges == 0 && stats.countryChanges == 0 {
-                Text(l.stabilitySummary(stats))
+                kvRow(l.en ? "Span" : "连续稳定", l.stabilitySummary(stats))
             }
-            if let geo = l.historyLocation(stats) { Text(geo) }
-            Text(l.reputationHistory(stats))
-                .help(l.en ? "Same IP and settings. Each source timestamp counts once, including cache hits."
-                           : "仅统计同配置、同 IP 的观测。每个来源的同一原始时间只计一次，重复读缓存不增加次数。")
-            if stats.attempts > 0 {
-                Text(l.en ? "Initial responses \(stats.responses)/\(stats.attempts)"
-                          : "首次请求 \(stats.responses)/\(stats.attempts) 次收到响应")
-            } else {
-                Text(l.en ? "No comparable initial probes" : "首次请求暂无可比样本")
+            if let geo = l.historyLocation(stats) {
+                kvRow(l.en ? "Region" : "地区核验", geo)
             }
+            kvRow(l.en ? "Reputation" : "信誉观测",
+                  l.reputationHistory(stats)
+                    .replacingOccurrences(of: "信誉观测去重后 · ", with: "")
+                    .replacingOccurrences(of: "Unique reputation observations · ", with: ""),
+                  help: l.en ? "Same IP and settings. Each source timestamp counts once, including cache hits."
+                             : "仅统计同配置、同 IP 的观测。每个来源的同一原始时间只计一次，重复读缓存不增加次数。")
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .panelBackground()
+    }
+
+    private var responseCard: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(l.en ? "Responses & challenges" : "响应与质询")
+                .font(.subheadline.weight(.semibold))
+            kvRow(l.en ? "Initial probes" : "首次请求",
+                  stats.attempts > 0
+                    ? (l.en ? "\(stats.responses)/\(stats.attempts) responded" : "\(stats.responses)/\(stats.attempts) 次收到响应")
+                    : (l.en ? "No comparable probes" : "暂无可比样本"))
             if stats.ipCount >= 2 {
                 ForEach(stats.means) { mean in
                     let unit = mean.metric == "ttfb" ? "TTFB" : (l.en ? "Total" : "总耗时")
-                    Text(l.en ? "\(mean.client) · \(unit) · \(mean.pairs) pairs · Mean cold \(mean.coldMs)ms, warm \(mean.warmMs)ms"
-                              : "\(mean.client) · \(unit) · \(mean.pairs) 对 · 平均冷连 \(mean.coldMs)ms · 热连 \(mean.warmMs)ms")
+                    let value = l.en
+                        ? "\(unit) · \(mean.pairs) pairs · New \(mean.coldMs)ms · Reused \(mean.warmMs)ms"
+                        : "\(unit) · \(mean.pairs) 对 · 新建 \(mean.coldMs)ms · 复用 \(mean.warmMs)ms"
+                    kvRow(mean.client, value)
                 }
             }
             ForEach(stats.anomalies) { row in
-                Text("\(l.historyEndpointName(row.endpoint)) (\(row.client)) · \(events(row, verbose: false))")
-                    .fontWeight(.medium)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(SemanticPalette(colorScheme: colorScheme).warning)
+                    Text("\(l.historyEndpointName(row.endpoint)) (\(row.client)) · \(events(row, verbose: false))")
+                        .fontWeight(.medium)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Text(l.en ? "Probe challenges cannot predict account verification frequency."
                       : "探测质询率不能推断账号验证频率。")
+                .font(.caption2)
                 .foregroundStyle(.secondary)
-            serviceHistory
-            if !stats.rows.isEmpty {
-                DisclosureGroup(l.en ? "All endpoints · Last 30 days" : "全部端点明细 · 近 30 天") {
-                    let range = [stats.ipStart, stats.last].map { $0.formatted(style) }.joined(separator: " – ")
-                    Text((l.en ? "Current IP · " : "当前 IP · ") + range
-                         + (l.en ? " · Rates and P95 require 20 samples per group." : " · 各项满 20 个样本显示百分比或 P95。"))
-                        .foregroundStyle(.secondary)
-                    endpointDetails
-                }
-            }
+                .padding(.top, 1)
         }
-        .font(.subheadline.monospacedDigit())
-        .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .panelBackground()
     }
 
     @ViewBuilder
-    private var serviceHistory: some View {
+    private var serviceHistoryCard: some View {
         if !stats.serviceRows.isEmpty || !stats.missingPrimaryEndpoints.isEmpty {
-            Divider()
-            Text(l.en ? "Primary probes · Last 7 days" : "各服务主探测 · 近 7 天").fontWeight(.semibold)
-            Text(l.en ? "Same IP and settings, per endpoint and client. Latest 20 attempts vs. the preceding 20. Rates and P95 need 20 samples per group. Changes need 20 in each period."
-                      : "同配置、同 IP，按端点和客户端比较最近 20 次与此前 20 次。各项满 20 个样本显示百分比和 P95，两期各满 20 个才比较变化。")
-                .foregroundStyle(.secondary)
-            Text(l.en ? "Timings use expected responses only. Gateway probes do not test model calls."
-                      : "耗时只统计预期响应。网关探测未验证模型调用。")
-                .foregroundStyle(.secondary)
-            ForEach(stats.serviceRows) { row in
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("\(l.historyEndpointName(row.endpoint)) · \(row.client)").fontWeight(.medium)
-                    Text(sampleRange(row)).font(.caption).foregroundStyle(.secondary)
-                    Text(l.expectedResponseHistory(row))
-                    if row.recent.timing.isEmpty {
-                        Text(l.en ? "No valid timing" : "暂无有效计时").foregroundStyle(.secondary)
-                    }
-                    ForEach(row.recent.timing.keys.sorted(), id: \.self) { key in
-                        if let values = row.recent.timing[key] {
-                            let metric = key == "ttfb" ? "TTFB" : (l.en ? "Total" : "总耗时")
-                            let old = row.previous.timing[key]
-                            Text("\(metric) · \(l.en ? "New" : "新建") " + l.historyTiming(values.cold, previous: old?.cold))
-                            Text("\(metric) · \(l.en ? "Reused" : "复用") " + l.historyTiming(values.warm, previous: old?.warm))
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(l.en ? "Primary probes" : "各服务主探测")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(l.en ? "Last 7 days" : "近 7 天")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .help(l.en ? "Same IP and settings, per endpoint and client. Latest 20 attempts vs. the preceding 20. Rates and P95 need 20 samples per group. Changes need 20 in each period. Timings use expected responses only; gateway probes do not test model calls."
+                                   : "同配置、同 IP，按端点和客户端比较最近 20 次与此前 20 次。各项满 20 个样本显示百分比和 P95，两期各满 20 个才比较变化。耗时只统计预期响应；网关探测未验证模型调用。")
+                }
+                Text(l.en ? "Rates and P95 require 20 samples. Gateway probes do not test model calls."
+                          : "满 20 个样本显示百分比与 P95 · 网关探测未验证模型调用")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                ForEach(Array(stats.serviceRows.enumerated()), id: \.element.id) { idx, row in
+                    if idx > 0 { Divider().opacity(0.6) }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("\(l.historyEndpointName(row.endpoint)) · \(row.client)")
+                                .fontWeight(.semibold)
+                            Spacer()
+                            Text(l.expectedResponseHistory(row))
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(sampleRange(row))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if row.recent.timing.isEmpty {
+                            Text(l.en ? "No valid timing" : "暂无有效计时")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(row.recent.timing.keys.sorted(), id: \.self) { key in
+                            if let values = row.recent.timing[key] {
+                                let metric = key == "ttfb" ? "TTFB" : (l.en ? "Total" : "总耗时")
+                                let old = row.previous.timing[key]
+                                kvRow("\(metric) · \(l.en ? "New" : "新建")", l.historyTiming(values.cold, previous: old?.cold))
+                                kvRow("\(metric) · \(l.en ? "Reused" : "复用")", l.historyTiming(values.warm, previous: old?.warm))
+                            }
                         }
                     }
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 3)
+                ForEach(stats.missingPrimaryEndpoints, id: \.self) { endpoint in
+                    Divider().opacity(0.6)
+                    Text(l.historyEndpointName(endpoint) + (l.en ? " · No comparable probes" : " · 暂无可比探测"))
+                        .foregroundStyle(.secondary)
+                }
             }
-            ForEach(stats.missingPrimaryEndpoints, id: \.self) { endpoint in
-                Text(l.historyEndpointName(endpoint) + (l.en ? " · No comparable probes" : " · 暂无可比探测"))
-                    .foregroundStyle(.secondary)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .panelBackground()
         }
     }
 
@@ -254,23 +348,23 @@ struct HistoryStatisticsView: View {
             return "\(range) (n=\(window.attempts))"
         }
         let recent = period(row.recent), previous = period(row.previous)
-        return l.en ? "Recent \(recent)\nPrevious \(previous)" : "近期 \(recent)\n前期 \(previous)"
+        return l.en ? "Recent \(recent)  ·  Previous \(previous)" : "近期 \(recent)  ·  前期 \(previous)"
     }
 
     private var endpointDetails: some View {
         ForEach(stats.rows) { row in
-            VStack(alignment: .leading, spacing: 4) {
-                Divider()
+            VStack(alignment: .leading, spacing: 3) {
+                Divider().opacity(0.6)
                 Text("\(l.historyEndpointName(row.endpoint)) · \(row.client)").fontWeight(.medium)
-                Text(events(row, verbose: true))
+                Text(events(row, verbose: true)).foregroundStyle(.secondary)
                 if row.recent.challenges > 0 && row.recent.attempts < row.attempts {
                     Text(l.recentChallenges(row))
                 }
                 ForEach(row.timing.keys.sorted(), id: \.self) { key in
                     if let values = row.timing[key] {
                         let unit = key == "ttfb" ? "TTFB" : (l.en ? "Total" : "总耗时")
-                        Text("\(unit) · \(l.en ? "Cold" : "冷连") \(l.historyTiming(values.cold, compare: false))")
-                        Text("\(unit) · \(l.en ? "Warm" : "热连") \(l.historyTiming(values.warm, compare: false))")
+                        kvRow("\(unit) · \(l.en ? "New" : "新建")", l.historyTiming(values.cold, compare: false))
+                        kvRow("\(unit) · \(l.en ? "Reused" : "复用")", l.historyTiming(values.warm, compare: false))
                     }
                 }
             }

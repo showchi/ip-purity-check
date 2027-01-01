@@ -89,7 +89,7 @@ struct MenuBarView: View {
         case .overview: bounds = (360, 660, 660)
         case .verification: bounds = (300, 620, 420)
         case .history: bounds = (220, 620, 280)
-        case .settings: bounds = (460, 640, 560)
+        case .settings: bounds = (460, 650, 580)
         case .details: bounds = (360, 660, 580)
         }
         guard let measured = pageContentHeights[page], measured > 0 else {
@@ -343,7 +343,7 @@ struct MenuBarView: View {
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
-            .padding(.horizontal, -8)
+            .padding(.top, -8)
         }
     }
 
@@ -984,9 +984,48 @@ struct MenuBarView: View {
         }
     }
 
+    private func splitDiagnosticSummary(_ raw: String, isV3: Bool) -> (summary: String, diag: String?) {
+        // 仅精简 curl (28) 超时且含耗时/字节数的长诊断，其余错误（DNS、拒绝连接、TLS、407 等）保留原文
+        guard isV3, let range = raw.range(of: #"\s*\(curl:\s*\(28\)\s*([^)]*)\)"#, options: .regularExpression) else {
+            return (raw, nil)
+        }
+        let detail = String(raw[range])
+        var msPart: String?
+        if let m = detail.range(of: #"(\d+)\s*milliseconds"#, options: .regularExpression) {
+            let digits = detail[m].filter(\.isNumber)
+            if !digits.isEmpty { msPart = "\(digits)ms" }
+        }
+        var sizePart: String?
+        if let m = detail.range(of: #"(\d+)\s*bytes received"#, options: .regularExpression) {
+            if let bytes = Double(detail[m].filter(\.isNumber)) {
+                sizePart = bytes >= 1024 ? "\(Int((bytes / 1024).rounded()))KB" : "\(Int(bytes))B"
+            }
+        }
+        guard msPart != nil || sizePart != nil else { return (raw, nil) }
+        let cleaned = raw.replacingCharacters(in: range, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let diag = ["curl 28", msPart, sizePart].compactMap { $0 }.joined(separator: " · ")
+        return (cleaned.isEmpty ? raw : cleaned, diag)
+    }
+
     private func checkRows(_ checks: [CheckItem], report: PurityReport, showPenalty: Bool = true,
                            commonRoute: String? = nil) -> some View {
-        ForEach(checks) { item in
+        let localeStyle = Date.FormatStyle.dateTime.month().day().hour().minute()
+            .locale(Locale(identifier: l.en ? "en_US" : "zh_CN"))
+        return ForEach(Array(checks.enumerated()), id: \.element.id) { idx, item in
+            if idx > 0 {
+                Divider().opacity(0.45)
+            }
+            let displayName: String = {
+                let localized = CheckLocalization.localizedName(for: item, l10n: l)
+                if report.isV3, localized.hasPrefix("服务: ") {
+                    return String(localized.dropFirst("服务: ".count))
+                }
+                return localized
+            }()
+            let summaryParts = splitDiagnosticSummary(
+                CheckLocalization.localizedSummary(for: item, in: report, l10n: l),
+                isV3: report.isV3
+            )
             HStack(alignment: .top, spacing: 8) {
                 Circle()
                     .fill(color(for: item.status))
@@ -994,7 +1033,7 @@ struct MenuBarView: View {
                     .padding(.top, 4)
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 4) {
-                        Text(CheckLocalization.localizedName(for: item, l10n: l))
+                        Text(displayName)
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                         Spacer(minLength: 4)
@@ -1004,7 +1043,7 @@ struct MenuBarView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Text(CheckLocalization.localizedSummary(for: item, in: report, l10n: l))
+                    Text(summaryParts.summary)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1013,7 +1052,7 @@ struct MenuBarView: View {
                             let isBypass = src.probeRoute == "system_bypass" || src.probeRoute == "no_proxy"
                             Text(l.ipSourceEvidenceLine(src))
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(isBypass ? Color.orange : .secondary)
+                                .foregroundStyle(isBypass ? palette.warning : .secondary)
                                 .textSelection(.enabled)
                         }
                     }
@@ -1021,21 +1060,23 @@ struct MenuBarView: View {
                        item.mayBypassProxy || item.proxyFailureConfirmed || item.meta?.probeRoute != commonRoute {
                         Text(route + (l.en ? " · Service egress unverified" : " · 服务实际出口未确认"))
                             .font(.caption2)
-                            .foregroundStyle(item.mayBypassProxy || item.proxyFailureConfirmed ? Color.orange : .secondary)
+                            .foregroundStyle(item.mayBypassProxy || item.proxyFailureConfirmed ? palette.warning : .secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if report.isV3, item.meta?.cached == true {
                         HStack(spacing: 3) {
                             Text(l.en ? "Cached" : "缓存结果")
                             if let observed = item.meta?.observedAt {
-                                Text(Date(timeIntervalSince1970: TimeInterval(observed)), format: .dateTime.month().day().hour().minute())
+                                Text(Date(timeIntervalSince1970: TimeInterval(observed)).formatted(localeStyle))
                             }
                         }
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     }
-                    if let timingLine = item.timing?.compactSummary(l10n: l, diagnosticsOnly: report.isV3) {
-                        Text(timingLine)
+                    let timingLine = item.timing?.compactSummary(l10n: l, diagnosticsOnly: report.isV3)
+                    let combinedDiag = [summaryParts.diag, timingLine].compactMap { $0 }.joined(separator: " · ")
+                    if !combinedDiag.isEmpty {
+                        Text(combinedDiag)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.tertiary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1087,10 +1128,12 @@ struct MenuBarView: View {
     }
 
     private var historyRows: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let style = Date.FormatStyle.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()
+            .locale(Locale(identifier: l.en ? "en_US" : "zh_CN"))
+        return VStack(alignment: .leading, spacing: 4) {
             ForEach(service.history.prefix(20)) { snap in
                 HStack(spacing: 6) {
-                    Text(snap.timestamp, format: .dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
+                    Text(snap.timestamp.formatted(style))
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Text(snap.ipv4.isEmpty ? l.noIPv4 : snap.ipv4)
@@ -1152,10 +1195,11 @@ struct MenuBarView: View {
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(service.isVerifying)
             case .history:
-                Button {
+                Button(role: .destructive) {
                     confirmClear = true
                 } label: {
-                    Text(l.en ? "Clear history" : "清空记录")
+                    Label(l.en ? "Clear history" : "清空记录", systemImage: "trash")
+                        .foregroundStyle(service.history.isEmpty ? Color.secondary : palette.failure)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 2)
                         .hoverHighlight(cornerRadius: 5)

@@ -428,10 +428,10 @@ struct ProbeTiming: Codable, Equatable {
         if let ttfb = ttfbMs, ttfb >= 0 { parts.append("TTFB \(ttfb)ms") }
         if diagnosticsOnly {
             if let code = warmHTTPStatus, code > 0 {
-                parts.append(l10n.en ? "Warm HTTP \(code)" : "热连 HTTP \(code)")
+                parts.append(l10n.en ? "Reused HTTP \(code)" : "复用 HTTP \(code)")
             }
             if let code = warmExitCode, code != 0 {
-                parts.append(l10n.en ? "Warm curl error \(code)" : "热连 curl 错误 \(code)")
+                parts.append(l10n.en ? "Reused curl error \(code)" : "复用 curl 错误 \(code)")
             }
             if let reason = warmReasonCode, !reason.isEmpty {
                 parts.append(l10n.warmFailure(reason))
