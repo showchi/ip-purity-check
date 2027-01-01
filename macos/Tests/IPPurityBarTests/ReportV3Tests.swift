@@ -312,7 +312,7 @@ final class ReportV3Tests: XCTestCase {
         let failed = ServiceSpeed(score: nil, metric: "none", coldMs: nil, warmMs: nil, evidenceLevel: "none",
                                   reasonCodes: ["NO_VALID_TIMING", "WARM_PROBE_FAILED"])
         for l in [L10n(en: false), L10n(en: true)] {
-            XCTAssertTrue(l.speedLabel(failed).contains(l.en ? "Warm probe failed" : "热连失败"))
+            XCTAssertTrue(l.speedLabel(failed).contains(l.en ? "Reuse probe failed" : "复用探测失败"))
             XCTAssertTrue(l.speedLabel(failed).contains(l.en ? "No valid speed sample" : "暂无有效测速样本"))
             XCTAssertNil(l.speedScoreLabel(failed))
         }
@@ -504,7 +504,7 @@ final class ReportV3Tests: XCTestCase {
             XCTAssertFalse(text.contains("210ms"))
             let incomplete = ServiceSpeed(score: 91, metric: "total", coldMs: 210, warmMs: nil,
                                           evidenceLevel: "partial", reasonCodes: ["WARM_PROBE_FAILED"])
-            XCTAssertTrue(l.speedLabel(incomplete).contains(en ? "Warm probe failed" : "热连失败"))
+            XCTAssertTrue(l.speedLabel(incomplete).contains(en ? "Reuse probe failed" : "复用探测失败"))
             XCTAssertFalse(l.speedLabel(incomplete).contains("TTFB"))
             XCTAssertTrue(l.speedScoreLabel(incomplete)?.contains(en ? "Cold only" : "仅冷连") == true)
             XCTAssertFalse(l.speedScoreLabel(svc.speed)?.contains(en ? "Cold only" : "仅冷连") == true)
@@ -1530,5 +1530,95 @@ final class ReportV3Tests: XCTestCase {
         XCTAssertFalse(service.isScanningClients)
         XCTAssertFalse(service.clientScanFallback)
         XCTAssertEqual(service.clientInventory, inventory)
+    }
+
+    func testClientFailureReasonsWarningPriorityChannelDetailsAndExpandedRowPolish() throws {
+        let zh = L10n(en: false), en = L10n(en: true)
+
+        // 1. ClientCheck.reason localization + usageLabel + VerificationPlan validation
+        var rep = try report(verdict: "WARN")
+        rep.services = ["codex", "claude", "gemini", "antigravity"].map { id in
+            ServiceReport(
+                id: id, title: id.capitalized, status: "pass", layer: "L1", latencyMs: 210,
+                reasonCodes: [], detail: "", detailCodes: [], target: true,
+                apiStatus: "pass", evidenceLevel: "full",
+                regionPolicy: RegionPolicy(status: "supported", source: "https://example.invalid/regions",
+                                           checkedAt: "2026-12-30", basis: id == "antigravity" ? "account" : "egress"),
+                advice: "reachable",
+                speed: ServiceSpeed(score: 95, metric: "ttfb", coldMs: 688, warmMs: 256,
+                                    evidenceLevel: "full", reasonCodes: [])
+            )
+        }
+        rep.clientChecks = [
+            "codex": ClientCheck(status: "verified", elapsedMs: 1200),
+            "claude": ClientCheck(status: "verified", elapsedMs: 900),
+            "antigravity": ClientCheck(status: "failed", elapsedMs: 411, reason: "invalid_flag"),
+        ]
+        rep.usage = ["agent": UsageAdvice(code: "client", targets: ["antigravity"])]
+        rep.reasonCodes = ["WEB_CHALLENGE", "CLIENT_CHECK_UNVERIFIED"]
+        XCTAssertTrue(zh.clientResult(rep.clientChecks!["antigravity"]!).contains("参数不兼容"))
+        XCTAssertTrue(en.clientResult(rep.clientChecks!["antigravity"]!).contains("Incompatible CLI flag"))
+        XCTAssertTrue(zh.usageLabel("agent", in: rep)?.contains("参数不兼容") == true)
+        XCTAssertTrue(en.usageLabel("agent", in: rep)?.contains("flags incompatible") == true)
+
+        let plan = VerificationPlan([.codex, .claude, .antigravity])
+        XCTAssertTrue(plan.accepts(rep))
+        var badReason = rep
+        badReason.clientChecks?["antigravity"]?.reason = "raw stderr"
+        XCTAssertFalse(plan.accepts(badReason))
+        var nonFailedReason = rep
+        nonFailedReason.clientChecks?["codex"]?.reason = "invalid_flag"
+        XCTAssertFalse(plan.accepts(nonFailedReason))
+
+        // 2. clientScope distinguishes uninstalled vs untested when inventory is known
+        let inv = ClientInventory(clients: [
+            "codex": InstalledClientInfo(cliInstalled: true, cliCommand: "codex", cliSource: "homebrew", desktopApps: [], verifiable: true),
+            "claude": InstalledClientInfo(cliInstalled: true, cliCommand: "claude", cliSource: "homebrew", desktopApps: [], verifiable: true),
+            "gemini": InstalledClientInfo(cliInstalled: false, cliCommand: "gemini", cliSource: nil, desktopApps: [], verifiable: false),
+            "antigravity": InstalledClientInfo(cliInstalled: true, cliCommand: "agy", cliSource: "homebrew", desktopApps: [], verifiable: true),
+        ])
+        XCTAssertTrue(zh.clientScope(rep, inventory: inv).contains("Gemini 未安装"))
+        XCTAssertTrue(en.clientScope(rep, inventory: inv).contains("Gemini not installed"))
+        XCTAssertTrue(zh.clientScope(rep, inventory: nil).contains("其余 1 项未测"))
+        let desktopOnlyInv = ClientInventory(clients: [
+            "codex": InstalledClientInfo(cliInstalled: true, cliCommand: "codex", cliSource: "homebrew", desktopApps: [], verifiable: true),
+            "claude": InstalledClientInfo(cliInstalled: true, cliCommand: "claude", cliSource: "homebrew", desktopApps: [], verifiable: true),
+            "gemini": InstalledClientInfo(cliInstalled: false, cliCommand: "gemini", cliSource: nil, desktopApps: ["Gemini.app"], verifiable: false),
+            "antigravity": InstalledClientInfo(cliInstalled: true, cliCommand: "agy", cliSource: "homebrew", desktopApps: [], verifiable: true),
+        ])
+        XCTAssertTrue(zh.clientScope(rep, inventory: desktopOnlyInv).contains("Gemini 无 CLI"))
+        XCTAssertTrue(en.clientScope(rep, inventory: desktopOnlyInv).contains("Gemini has no CLI"))
+        XCTAssertFalse(zh.clientScope(rep, inventory: desktopOnlyInv).contains("Gemini 未安装"))
+
+        // 3. headerWarningSummary ranks client failure & reputation alert above web challenge
+        XCTAssertEqual(zh.headerWarningSummary(rep)?.short, "客户端未通过")
+        XCTAssertEqual(en.headerWarningSummary(rep)?.short, "Client failed")
+        var riskAlert = try report(verdict: "WARN")
+        riskAlert.reasonCodes = ["WEB_CHALLENGE"]
+        riskAlert.risk = IPRisk(level: "elevated", score: 50, evidenceLevel: "partial",
+                                reasonCodes: ["HOSTING_NETWORK"], providersTotal: 3,
+                                observation: "warning", networkTypes: nil, sharing: "unknown")
+        XCTAssertEqual(zh.headerWarningSummary(riskAlert)?.short, "风险库告警")
+        XCTAssertEqual(en.headerWarningSummary(riskAlert)?.short, "Reputation alert")
+
+        // 4. channelLabel surfaces HTTP status / truncation / partial response instead of bare warning
+        let metaWithHTTP = try JSONDecoder().decode(CheckMeta.self, from: Data(#"{"http_status":302}"#.utf8))
+        let oauthWarn = CheckItem(checkId: "google_oauth", name: "Google OAuth", status: "warn",
+                                  summary: "", details: "", reasonCode: "PROBE_ERROR", layer: "L1", meta: metaWithHTTP)
+        XCTAssertEqual(zh.channelLabel("Google 账号入口", status: "warn", item: oauthWarn), "Google 账号入口 响应异常（HTTP 302）")
+        XCTAssertEqual(en.channelLabel("Google sign-in", status: "warn", item: oauthWarn), "Google sign-in response error (HTTP 302)")
+        let truncated = CheckItem(checkId: "google_oauth", name: "Google OAuth", status: "warn",
+                                  summary: "", details: "", reasonCode: "PROBE_ERROR", layer: "detector",
+                                  meta: try JSONDecoder().decode(CheckMeta.self, from: Data(#"{"incomplete_response":true}"#.utf8)))
+        XCTAssertEqual(zh.channelLabel("Google 账号入口", status: "warn", item: truncated), "Google 账号入口 响应超出限制")
+
+        // 5. Expanded row uses 新建/复用 terminology, drops duplicate ms, and exposes https link
+        let codex = try XCTUnwrap(rep.targetServices.first { $0.id == "codex" })
+        let row = zh.serviceTableRow(codex, in: rep)
+        XCTAssertFalse(row.detailText.contains("冷 "))
+        XCTAssertFalse(row.detailText.contains("热 "))
+        XCTAssertFalse(row.tooltip.contains("冷 "))
+        XCTAssertFalse(row.tooltip.contains("热 "))
+        XCTAssertEqual(row.policySourceURL?.scheme, "https")
     }
 }

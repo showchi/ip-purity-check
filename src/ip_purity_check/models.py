@@ -346,6 +346,7 @@ class SpurObservation:
 class ClientCheck:
     status: str
     elapsed_ms: int
+    reason: Optional[str] = None
 
 
 @dataclass

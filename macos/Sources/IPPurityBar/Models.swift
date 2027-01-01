@@ -169,9 +169,11 @@ struct CoverageInfo: Codable {
 struct ClientCheck: Codable, Equatable {
     let status: String
     let elapsedMs: Int
+    var reason: String?
     enum CodingKeys: String, CodingKey {
         case status
         case elapsedMs = "elapsed_ms"
+        case reason
     }
 }
 

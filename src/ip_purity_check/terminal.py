@@ -39,6 +39,14 @@ _ADVICE = {"blocked": "核心 API 受阻", "policy_risk": "主力账号存在地
 _STATUS = {"pass": "可达", "warn": "有提示", "fail": "受阻", "unknown": "未验证", "skip": "未检测"}
 _CLIENT = {"verified": "回答匹配", "missing": "未找到客户端", "timeout": "超时", "failed": "运行失败",
            "unexpected": "未收到预期回答", "unavailable": "无法启动"}
+_CLIENT_REASON = {
+    "invalid_flag": "参数不兼容，请检查 CLI 版本",
+    "auth_required": "未登录或凭证无效",
+    "quota_exceeded": "额度或余额不足",
+    "rate_limited": "触发限流",
+    "network_error": "网络连接失败",
+    "permission_denied": "权限受限",
+}
 _NETWORK = {"residential": "住宅特征", "isp": "固定宽带 ISP", "datacenter": "机房特征",
             "corporate": "企业网络", "education": "教育网络", "mobile": "移动网络"}
 _SHARING = {"likely_shared": "IPQS 标记可能共享", "not_flagged": "IPQS 未标记共享，无法确认独享",
@@ -534,7 +542,8 @@ def format_readiness(report: ReadinessReport, use_color: bool, *, verbose: bool 
         lines.append(row)
         client = report.client_checks.get(service.id)
         if client:
-            lines.append(f"       客户端实测  {_CLIENT[client.status]} · 含启动总耗时 {client.elapsed_ms}ms")
+            detail = f"（{_CLIENT_REASON[client.reason]}）" if client.reason in _CLIENT_REASON else ""
+            lines.append(f"       客户端实测  {_CLIENT[client.status]}{detail} · 含启动总耗时 {client.elapsed_ms}ms")
         policy = service.region_policy
         association = "，另查账号关联地区和方案资格" if policy.basis == "account" else ""
         policy_label = _POLICY[policy.status]

@@ -67,6 +67,12 @@ extension L10n {
                 return en ? "\(names) client not found; check install and PATH"
                           : "未找到 \(names) 客户端，请核对安装位置和 PATH"
             }
+            let allFlagError = !advice.targets.isEmpty
+                && advice.targets.allSatisfy { report.clientChecks?[$0]?.reason == "invalid_flag" }
+            if allFlagError {
+                return en ? "\(names) CLI flags incompatible; check CLI version"
+                          : "\(names) 参数不兼容，请核对 CLI 版本"
+            }
             return en ? "Check \(names) client sign-in and settings" : "\(names) 客户端实测未通过，请核对登录和配置"
         case ("agent", "second"): return en ? "Retest \(names) connection reuse" : "\(names) 第二次请求异常，请复测连接复用"
         case ("agent", "daily"): return en ? "Check Antigravity Daily" : "Antigravity Daily 需复核"
@@ -232,22 +238,73 @@ extension L10n {
         }
     }
 
+    func clientFailureReason(_ reason: String?) -> String? {
+        switch reason {
+        case "invalid_flag": return en ? "Incompatible CLI flag" : "参数不兼容，请核对 CLI 版本"
+        case "auth_required": return en ? "Sign-in required" : "未登录或凭证无效"
+        case "quota_exceeded": return en ? "Quota exceeded" : "额度或余额不足"
+        case "rate_limited": return en ? "Rate limited" : "触发限流"
+        case "network_error": return en ? "Network error" : "网络连接失败"
+        case "permission_denied": return en ? "Permission denied" : "权限受限"
+        default: return nil
+        }
+    }
+
     func clientResult(_ result: ClientCheck) -> String {
         if result.status == "missing" {
             return en ? "Client not found · Check install location and PATH"
                       : "未找到客户端 · 请核对安装位置和 PATH"
         }
-        let label = clientCheckLabel(result.status)
+        var label = clientCheckLabel(result.status)
+        if result.status == "failed", let detail = clientFailureReason(result.reason) {
+            label += en ? " (\(detail))" : "（\(detail)）"
+        }
         if result.status == "unavailable" { return label }
         return label + (en ? " · \(result.elapsedMs)ms incl. startup" : " · \(result.elapsedMs)ms（含启动）")
     }
 
-    func clientScope(_ report: PurityReport) -> String {
+    func clientScope(_ report: PurityReport, inventory: ClientInventory? = nil) -> String {
         let results = report.targetServices.compactMap { report.clientChecks?[$0.id] }
         guard !results.isEmpty else { return probeScope }
         let count = "\(results.filter { $0.status == "verified" }.count)/\(results.count)"
-        let missing = report.targetServices.count - results.count
-        let scope = missing > 0 ? (en ? " · \(missing) untested" : " · 其余 \(missing) 项未测") : ""
+        let missing = report.targetServices.filter { report.clientChecks?[$0.id] == nil }
+        let scope: String
+        if missing.isEmpty {
+            scope = ""
+        } else if let inventory {
+            let noCLI = missing.filter {
+                guard let info = inventory.clients[$0.id] else { return false }
+                return !info.verifiable && !info.desktopApps.isEmpty
+            }
+            let uninstalled = missing.filter {
+                guard let info = inventory.clients[$0.id] else { return false }
+                return !info.verifiable && info.desktopApps.isEmpty
+            }
+            let untested = missing.filter {
+                inventory.clients[$0.id] == nil || inventory.clients[$0.id]?.verifiable == true
+            }
+            var parts: [String] = []
+            if !untested.isEmpty {
+                parts.append(en ? "\(untested.count) untested" : "其余 \(untested.count) 项未测")
+            }
+            if !noCLI.isEmpty {
+                if noCLI.count == 1, let only = noCLI.first {
+                    parts.append(en ? "\(only.title) has no CLI" : "\(only.title) 无 CLI")
+                } else {
+                    parts.append(en ? "\(noCLI.count) without CLI" : "\(noCLI.count) 项无 CLI")
+                }
+            }
+            if !uninstalled.isEmpty {
+                if uninstalled.count == 1, let only = uninstalled.first {
+                    parts.append(en ? "\(only.title) not installed" : "\(only.title) 未安装")
+                } else {
+                    parts.append(en ? "\(uninstalled.count) not installed" : "\(uninstalled.count) 项未安装")
+                }
+            }
+            scope = parts.isEmpty ? "" : " · " + parts.joined(separator: " · ")
+        } else {
+            scope = en ? " · \(missing.count) untested" : " · 其余 \(missing.count) 项未测"
+        }
         return en ? "Client checks passed \(count)\(scope) · Route may vary" : "客户端实测通过 \(count)\(scope) · 实际分流可能不同"
     }
 
@@ -281,9 +338,10 @@ extension L10n {
         add(codes.contains("PROXY_AUTH_REQUIRED"), "代理需认证", "Proxy auth")
         add(codes.contains("WEB_ACCESS_DENIED") || codes.contains("API_ACCESS_DENIED"), "入口受阻", "Entry blocked")
         add(!codes.isDisjoint(with: CheckLocalization.transportFailCodes), "入口连接失败", "Entry network error")
+        add(codes.contains("CLIENT_CHECK_UNVERIFIED"), "客户端未通过", "Client failed")
+        add(report.risk?.observation == "warning", "风险库告警", "Reputation alert")
         add(codes.contains("WEB_CHALLENGE") || codes.contains("API_CHALLENGE"), "触发质询", "Challenged")
         add(codes.contains("SERVICE_RATE_LIMITED") || codes.contains("SERVICE_UNAVAILABLE"), "服务异常", "Service error")
-        add(codes.contains("CLIENT_CHECK_UNVERIFIED"), "客户端未通过", "Client failed")
         add(codes.contains("WARM_PROBE_FAILED"), "复用异常", "Reuse failed")
         add(codes.contains("PROBE_ERROR"), "响应异常", "Probe issue")
         add(codes.contains("SHARED_CONNECTION") || report.risk?.sharing == "likely_shared", "可能共享", "Possibly shared")
@@ -421,23 +479,31 @@ extension L10n {
             return en ? "\(scope) unexpected status" : "\(scope) 状态码异常"
         }
         if status == "warn" {
+            let httpSuffix = item?.meta?.httpStatus.map { en ? " (HTTP \($0))" : "（HTTP \($0)）" } ?? ""
             switch code {
-            case "SERVICE_RATE_LIMITED": return en ? "\(scope) rate limited" : "\(scope) 限流"
-            case "SERVICE_UNAVAILABLE": return en ? "\(scope) service error" : "\(scope) 服务异常"
-            case "PROBE_ERROR" where item?.layer == "detector": return en ? "\(scope) probe error" : "\(scope) 检测异常"
+            case "SERVICE_RATE_LIMITED": return (en ? "\(scope) rate limited" : "\(scope) 限流") + httpSuffix
+            case "SERVICE_UNAVAILABLE": return (en ? "\(scope) service error" : "\(scope) 服务异常") + httpSuffix
+            case "PROBE_ERROR" where item?.meta?.incompleteResponse == true:
+                return en ? "\(scope) response truncated" : "\(scope) 响应超出限制"
+            case "PROBE_ERROR" where item?.meta?.partialResponse == true:
+                return en ? "\(scope) incomplete response" : "\(scope) 响应未完成"
+            case "PROBE_ERROR" where item?.layer == "detector":
+                return (en ? "\(scope) probe error" : "\(scope) 检测异常") + httpSuffix
+            case "PROBE_ERROR":
+                return (en ? "\(scope) response error" : "\(scope) 响应异常") + httpSuffix
             case "NETWORK_OFFLINE": return en ? "\(scope) offline" : "\(scope) 本地网络离线"
-            default: return en ? "\(scope) warning" : "\(scope) 异常"
+            default: return (en ? "\(scope) warning" : "\(scope) 异常") + httpSuffix
             }
         }
         if status == "fail" { return en ? "\(scope) failed" : "\(scope) 失败" }
         return en ? "\(scope) unknown" : "\(scope) 未验证"
     }
 
-    /// 使用 Python 选择的同一对冷、热样本。原始错误耗时仅在详情中作诊断信息。
+    /// 使用 Python 选择的同一对新建、复用样本。原始错误耗时仅在详情中作诊断信息。
     func speedLabel(_ speed: ServiceSpeed?) -> String {
         guard let speed, let cold = speed.coldMs, ["ttfb", "total"].contains(speed.metric) else {
             if speed?.reasonCodes.contains("WARM_PROBE_FAILED") == true {
-                return en ? "No valid speed sample · Warm probe failed" : "暂无有效测速样本 · 热连失败"
+                return en ? "No valid speed sample · Reuse probe failed" : "暂无有效测速样本 · 复用探测失败"
             }
             return en ? "No valid speed sample" : "暂无有效测速样本"
         }
@@ -446,16 +512,16 @@ extension L10n {
             guard let raw = value, let result = SpeedTier(rawValue: raw) else { return "" }
             return " " + speedTierLabel(result)
         }
-        let coldLabel = (en ? "Cold \(cold)ms" : "冷 \(cold)ms") + tier(speed.coldTier)
+        let coldLabel = (en ? "New \(cold)ms" : "新建 \(cold)ms") + tier(speed.coldTier)
         let warmLabel: String
         if let warm = speed.reusedMs {
-            warmLabel = (en ? "Warm \(warm)ms" : "热 \(warm)ms") + tier(speed.warmTier)
+            warmLabel = (en ? "Reused \(warm)ms" : "复用 \(warm)ms") + tier(speed.warmTier)
         } else if speed.reasonCodes.contains("WARM_PROBE_FAILED") {
-            warmLabel = en ? "Warm probe failed" : "热连失败"
+            warmLabel = en ? "Reuse probe failed" : "复用探测失败"
         } else if speed.reasonCodes.contains("WARM_NOT_REUSED") {
             warmLabel = en ? "No reuse" : "未复用"
         } else {
-            warmLabel = en ? "Warm unverified" : "热连未验证"
+            warmLabel = en ? "Reuse unverified" : "复用未验证"
         }
         return "\(unit)  \(coldLabel) · \(warmLabel)"
     }
@@ -875,6 +941,8 @@ extension L10n {
         let reusedConnText: String
         let reusedConnTone: String // "normal" | "fast" | "warn" | "fail"
         let tooltip: String
+        let detailText: String
+        let policySourceURL: URL?
     }
 
     /// 面向菜单栏 4 列对比表的精简行模型：连接范围、新建连接、复用连接一眼横向对比。
@@ -994,13 +1062,40 @@ extension L10n {
         let totalFallback = speed?.metric == "total"
             && report.targetServices.contains { $0.measuredSpeed?.metric == "ttfb" }
         var tipParts = [serviceChannels(service, in: report), speedLabel(service.reached ? service.speed : nil)]
-        if let primary, let route = probeRoute(primary) {
-            tipParts.append(en ? "Primary probe · \(route) · Egress unverified"
-                               : "主探测 · \(route) · 服务实际出口未确认")
+        var detailParts = [serviceChannels(service, in: report)]
+        if let speed = service.reached ? service.speed : nil {
+            let unit = speed.metric == "ttfb" ? (en ? "TTFB" : "首字节") : (en ? "Total" : "总耗时")
+            if speed.coldMs == nil {
+                detailParts.append(speed.reasonCodes.contains("WARM_PROBE_FAILED")
+                    ? (en ? "No valid timing · Reuse probe failed" : "暂无有效测速 · 复用探测失败")
+                    : (en ? "No valid timing" : "暂无有效测速"))
+            } else if speed.reasonCodes.contains("WARM_PROBE_FAILED") {
+                detailParts.append(en ? "\(unit) · New only · Reuse probe failed" : "\(unit) · 仅新建 · 复用探测失败")
+            } else if speed.reasonCodes.contains("WARM_NOT_REUSED") {
+                detailParts.append(en ? "\(unit) · New only · Connection not reused" : "\(unit) · 仅新建 · 未复用连接")
+            } else if speed.reusedMs == nil {
+                detailParts.append(en ? "\(unit) · New only · Reuse unverified" : "\(unit) · 仅新建 · 复用未验证")
+            }
         }
+        if let primary, let route = probeRoute(primary) {
+            let routeText = en ? "Primary probe · \(route) · Egress unverified"
+                               : "主探测 · \(route) · 服务实际出口未确认"
+            tipParts.append(routeText)
+            detailParts.append(routeText)
+        }
+        var policySourceURL: URL?
         if let policy = service.regionPolicy {
-            tipParts.append(policyLabel(policy) + (policy.checkedAt.isEmpty ? "" : " · \(policy.checkedAt)"))
-            if !policy.source.isEmpty { tipParts.append(policy.source) }
+            let policyText = policyLabel(policy) + (policy.checkedAt.isEmpty ? "" : " · \(policy.checkedAt)")
+            tipParts.append(policyText)
+            detailParts.append(policyText)
+            if !policy.source.isEmpty {
+                tipParts.append(policy.source)
+                if let url = URL(string: policy.source), url.scheme?.lowercased() == "https", url.host != nil {
+                    policySourceURL = url
+                } else {
+                    detailParts.append(policy.source)
+                }
+            }
         }
         return ServiceTableRowPresentation(
             scopeLabel: scopeLabel,
@@ -1012,7 +1107,9 @@ extension L10n {
             newConnTone: newConnTone,
             reusedConnText: reusedConnText,
             reusedConnTone: reusedConnTone,
-            tooltip: tipParts.joined(separator: "\n")
+            tooltip: tipParts.joined(separator: "\n"),
+            detailText: detailParts.joined(separator: "\n"),
+            policySourceURL: policySourceURL
         )
     }
 }

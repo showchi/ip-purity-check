@@ -49,18 +49,54 @@ private struct NonGreedyMaxWidthLayout: Layout {
     }
 }
 
+private struct ContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct MeasureContentHeightModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content.background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: ContentHeightKey.self, value: proxy.size.height)
+            }
+        )
+    }
+}
+
 struct MenuBarView: View {
     @ObservedObject var service: CheckerService
     @State private var detailMode: DetailMode = .collapsed
     @State private var showUnscored = false
-    private enum Page { case overview, details, history, settings, verification }
+    private enum Page: Hashable { case overview, details, history, settings, verification }
     @State private var page: Page = .overview
     @State private var confirmClear = false
     @State private var confirmQuit = false
+    @State private var pageContentHeights: [Page: CGFloat] = [:]
 
     private var l: L10n { service.l10n }
     @Environment(\.colorScheme) private var colorScheme
+    private var palette: SemanticPalette { SemanticPalette(colorScheme: colorScheme) }
     private var isV3: Bool { service.report?.isV3 == true }
+
+    private var targetV3Height: CGFloat {
+        // 头部 + 底栏 + 分隔线 + 外边距的固定高度预算
+        let chromeHeight: CGFloat = page == .overview ? 92 : 98
+        let bounds: (min: CGFloat, max: CGFloat, fallback: CGFloat)
+        switch page {
+        case .overview: bounds = (360, 660, 660)
+        case .verification: bounds = (300, 620, 420)
+        case .history: bounds = (220, 620, 280)
+        case .settings: bounds = (460, 640, 560)
+        case .details: bounds = (360, 660, 580)
+        }
+        guard let measured = pageContentHeights[page], measured > 0 else {
+            return bounds.fallback
+        }
+        return min(bounds.max, max(bounds.min, measured + chromeHeight))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: isV3 ? 8 : 10) {
@@ -80,6 +116,7 @@ struct MenuBarView: View {
                         page = .overview
                         return true
                     }
+                    .modifier(MeasureContentHeightModifier())
                     .task {
                         if service.clientInventory == nil {
                             await service.scanInstalledClients()
@@ -90,23 +127,28 @@ struct MenuBarView: View {
                 pageHeader(l.en ? "Details" : "检测详情")
                 ScrollView {
                     if let report = service.report {
-                        detailsPage(report, history: historySummary).padding(.trailing, 2)
+                        detailsPage(report, history: historySummary)
+                            .padding(.trailing, 2)
+                            .modifier(MeasureContentHeightModifier())
                     }
                 }
             case .settings:
                 pageHeader(l.settings)
-                ScrollView {
-                    settingsPage.padding(.trailing, 2)
-                }
+                settingsPage
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .history:
                 pageHeader(l.recentHistoryTitle)
                 ScrollView {
-                    historySection(historySummary).padding(.trailing, 2)
+                    historySection(historySummary)
+                        .padding(.trailing, 2)
+                        .modifier(MeasureContentHeightModifier())
                 }
             case .overview:
                 headerSection
                 ScrollView {
-                    mainScrollContent.padding(.trailing, 2)
+                    mainScrollContent
+                        .padding(.trailing, 2)
+                        .modifier(MeasureContentHeightModifier())
                 }
                 if let report = service.report, !report.isV3, !report.manualLinks.isEmpty {
                     manualLinksRow(report)
@@ -118,9 +160,23 @@ struct MenuBarView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, isV3 ? 12 : 14)
-        .frame(width: isV3 ? 436 : 370, height: isV3 ? 590 : 460, alignment: .top)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(width: isV3 ? 436 : 370, height: isV3 ? targetV3Height : 460, alignment: .top)
+        .background(.regularMaterial)
         .background(WindowAppearanceBridge(theme: service.appTheme))
+        .background(
+            Button("") { requestQuit() }
+                .keyboardShortcut("q", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        )
+        .onPreferenceChange(ContentHeightKey.self) { height in
+            guard height > 0 else { return }
+            let rounded = ceil(height)
+            if abs((pageContentHeights[page] ?? 0) - rounded) > 2 {
+                pageContentHeights[page] = rounded
+            }
+        }
         .onChange(of: detailMode) { _ in
             showUnscored = false
         }
@@ -129,6 +185,11 @@ struct MenuBarView: View {
             showUnscored = false
             if page == .details || page == .verification { page = .overview }
         }
+    }
+
+    private func requestQuit() {
+        if service.isVerifying { confirmQuit = true }
+        else { NSApplication.shared.terminate(nil) }
     }
 
     private var historySummary: HistoryStatistics? {
@@ -156,7 +217,12 @@ struct MenuBarView: View {
             if let report = service.report {
                 summaryCard(report)
                 if report.isV3 {
-                    ReadinessView(report: report, l: l, history: stats)
+                    ReadinessView(report: report, l: l, history: stats, inventory: service.clientInventory)
+                        .task(id: report.clientChecks?.keys.sorted().joined(separator: ",")) {
+                            if report.clientChecks?.isEmpty == false && service.clientInventory == nil && !service.clientScanFallback {
+                                await service.scanInstalledClients()
+                            }
+                        }
                 } else {
                     if let dims = report.dimensions, !dims.isEmpty {
                         dimensionsRow(dims, scoringVersion: report.scoringVersion)
@@ -196,9 +262,13 @@ struct MenuBarView: View {
                         page = .overview
                     } label: {
                         Label(l.back, systemImage: "chevron.left")
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .hoverHighlight(cornerRadius: 5)
                     }
                     .buttonStyle(.plain)
                     .font(.subheadline.weight(.medium))
+                    .keyboardShortcut(.cancelAction)
                     Spacer()
                 }
             }
@@ -207,112 +277,73 @@ struct MenuBarView: View {
     }
 
     private var settingsPage: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             if let err = service.errorMessage {
-                banner(text: err, color: .red, icon: "exclamationmark.triangle.fill")
+                banner(text: err, color: palette.failure, icon: "exclamationmark.triangle.fill")
             }
 
-            HStack {
-                Text(l.languageLabel)
-                    .font(.caption)
-                Spacer()
-                Picker("", selection: $service.appLanguageRaw) {
-                    ForEach(AppLanguage.allCases) { opt in
-                        Text(opt.label(isEnglish: l.en)).tag(opt.rawValue)
+            Form {
+                Section(l.en ? "General" : "通用") {
+                    Picker(l.languageLabel, selection: $service.appLanguageRaw) {
+                        ForEach(AppLanguage.allCases) { opt in
+                            Text(opt.label(isEnglish: l.en)).tag(opt.rawValue)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    Picker(l.appearanceLabel, selection: $service.appThemeRaw) {
+                        ForEach(AppTheme.allCases) { opt in
+                            Text(opt.label(isEnglish: l.en)).tag(opt.rawValue)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    Picker(l.refreshIntervalLabel, selection: $service.refreshIntervalSeconds) {
+                        ForEach(RefreshInterval.allCases) { opt in
+                            Text(l.refreshLabel(opt)).tag(opt.rawValue)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: service.refreshIntervalSeconds) { _ in
+                        service.rescheduleTimer()
+                    }
+
+                    Toggle(l.en ? "Monochrome menu bar icon" : "菜单栏单色图标", isOn: $service.menuBarMonochrome)
+                }
+
+                Section {
+                    TextField(l.proxyLabel, text: $service.customProxy, prompt: Text("http://127.0.0.1:7890"))
+                    TextField(l.repoLabel, text: $service.repoPath, prompt: Text("/Users/.../ip-purity-check"))
+                } header: {
+                    Text(l.en ? "Network & Proxy" : "网络与代理")
+                } footer: {
+                    Text(l.networkFooter)
+                }
+
+                Section {
+                    SecureField(l.abuseLabel, text: $service.abuseIPDBKey, prompt: Text(l.keyPlaceholder))
+                    TextField(l.scamURLLabel, text: $service.scamalyticsURL, prompt: Text(l.keyPlaceholder))
+                    SecureField(l.scamKeyLabel, text: $service.scamalyticsKey, prompt: Text(l.keyPlaceholder))
+                    SecureField(l.ipqsLabel, text: $service.ipqsKey, prompt: Text(l.keyPlaceholder))
+                } header: {
+                    Text(l.en ? "Risk Databases" : "风险库凭据")
+                } footer: {
+                    Text(l.credentialsFooter)
+                }
+
+                Section(l.en ? "About" : "关于") {
+                    HStack {
+                        Text(l.en ? "Version" : "版本")
+                        Spacer()
+                        Text(AppVersion.current)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.small)
-                .frame(width: 150)
             }
-
-            HStack {
-                Text(l.appearanceLabel)
-                    .font(.caption)
-                Spacer()
-                Picker("", selection: $service.appThemeRaw) {
-                    ForEach(AppTheme.allCases) { opt in
-                        Text(opt.label(isEnglish: l.en)).tag(opt.rawValue)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.small)
-                .frame(width: 150)
-            }
-
-            HStack {
-                Text(l.refreshIntervalLabel)
-                    .font(.caption)
-                Spacer()
-                Picker("", selection: $service.refreshIntervalSeconds) {
-                    ForEach(RefreshInterval.allCases) { opt in
-                        Text(l.refreshLabel(opt)).tag(opt.rawValue)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.small)
-                .frame(width: 150)
-                .onChange(of: service.refreshIntervalSeconds) { _ in
-                    service.rescheduleTimer()
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(l.proxyTitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                TextField("http://127.0.0.1:7890", text: $service.customProxy)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(l.repoTitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                TextField("/Users/.../ip-purity-check", text: $service.repoPath)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(l.abuseTitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                SecureField(l.keyPlaceholder, text: $service.abuseIPDBKey)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(l.scamURLTitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                TextField(l.keyPlaceholder, text: $service.scamalyticsURL)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(l.scamKeyTitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                SecureField(l.keyPlaceholder, text: $service.scamalyticsKey)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(l.ipqsTitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                SecureField(l.keyPlaceholder, text: $service.ipqsKey)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-            }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .padding(.horizontal, -8)
         }
     }
 
@@ -326,12 +357,12 @@ struct MenuBarView: View {
                     .foregroundStyle(service.statusColor)
                     .accessibilityLabel(verdict)
                 Text(l.appTitle).font(.headline).fixedSize()
-                let warningColor: Color = colorScheme == .dark ? .orange : Color(red: 0.68, green: 0.33, blue: 0.0)
+                let warningColor: Color = palette.warning
                 if let risk = report.risk, ["high", "critical"].contains(risk.level) {
                     let detail = warning.map { "\($0.detail)\n" } ?? ""
                     Text(l.riskLabel(risk))
                         .font(.subheadline.bold())
-                        .foregroundStyle(.red)
+                        .foregroundStyle(palette.failure)
                         .lineLimit(1)
                         .help(verdict + " · " + detail + coverageHelp(report))
                 } else if let warning {
@@ -342,9 +373,9 @@ struct MenuBarView: View {
                         .truncationMode(.tail)
                         .help("\(verdict)\(l.en ? ": " : "：")\(warning.detail)\n\(coverageHelp(report))")
                 } else {
-                    let verdictColor: Color = report.verdict == "FAIL" ? .red
+                    let verdictColor: Color = report.verdict == "FAIL" ? palette.failure
                         : (report.verdict == "WARN" ? warningColor
-                            : (report.verdict == "PASS" ? (colorScheme == .dark ? .green : Color(red: 0.02, green: 0.46, blue: 0.31)) : .secondary))
+                            : (report.verdict == "PASS" ? palette.positive : .secondary))
                     Text(verdict)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(verdictColor)
@@ -400,18 +431,21 @@ struct MenuBarView: View {
                     }
                 }
                 .frame(width: 24, height: 24)
+                .hoverHighlight(cornerRadius: 6)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .disabled(service.isChecking)
+            .keyboardShortcut("r", modifiers: .command)
+            .accessibilityLabel(l.refreshHelp)
             .help(l.refreshHelp)
         }
     }
 
     private func coverageHelp(_ report: PurityReport) -> String {
-        guard let cov = report.coverage else { return l.clientScope(report) }
+        guard let cov = report.coverage else { return l.clientScope(report, inventory: service.clientInventory) }
         let count = "\(cov.corePassed)/\(cov.coreTotal)"
-        return (l.en ? "Evidence \(count)" : "证据覆盖 \(count)") + " · " + l.clientScope(report)
+        return (l.en ? "Evidence \(count)" : "证据覆盖 \(count)") + " · " + l.clientScope(report, inventory: service.clientInventory)
     }
 
     @ViewBuilder
@@ -451,14 +485,12 @@ struct MenuBarView: View {
                     Spacer(minLength: 0)
                     Text(l.ipv6Label(report))
                         .fixedSize()
-                        .foregroundStyle(mismatch ? Color.orange : Color.secondary)
+                        .foregroundStyle(mismatch ? palette.warning : Color.secondary)
                 }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 if let hint = l.egressStatusHint(report) {
-                    let hintColor: Color = hint.isConflict
-                        ? (colorScheme == .dark ? .orange : Color(red: 0.68, green: 0.33, blue: 0.0))
-                        : .secondary
+                    let hintColor: Color = hint.isConflict ? palette.warning : .secondary
                     Label(hint.label, systemImage: "exclamationmark.circle")
                         .font(.caption.weight(hint.isConflict ? .medium : .regular))
                         .foregroundStyle(hintColor)
@@ -496,21 +528,31 @@ struct MenuBarView: View {
     }
 
     private func address(_ report: PurityReport) -> some View {
-        HStack(spacing: 5) {
-            Text(report.ipv4.isEmpty ? l.noIPv4 : report.ipv4)
-                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                .lineLimit(1)
+        Group {
             if !report.ipv4.isEmpty {
                 Button {
                     service.copyIP(report.ipv4)
                 } label: {
-                    Image(systemName: service.copiedIP ? "checkmark" : "doc.on.doc")
-                        .font(.subheadline)
+                    HStack(spacing: 5) {
+                        Text(report.ipv4)
+                            .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: service.copiedIP ? "checkmark" : "doc.on.doc")
+                            .font(.caption)
+                            .foregroundStyle(service.copiedIP ? palette.positive : .secondary)
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .hoverHighlight(cornerRadius: 5)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(service.copiedIP ? .green : .secondary)
                 .accessibilityLabel(l.copyIPHelp)
                 .help(l.copyIPHelp)
+            } else {
+                Text(l.noIPv4)
+                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    .lineLimit(1)
             }
         }
         .fixedSize()
@@ -1068,7 +1110,7 @@ struct MenuBarView: View {
     }
 
     private var footerActions: some View {
-        HStack(spacing: isV3 ? 11 : 15) {
+        HStack(spacing: isV3 ? 10 : 15) {
             switch page {
             case .details:
                 if let report = service.report {
@@ -1076,9 +1118,29 @@ struct MenuBarView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Spacer()
+                Text(AppVersion.current)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             case .verification:
                 Text(l.en ? "Manual only" : "仅手动执行").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text(AppVersion.current)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             case .settings:
+                Button(l.en ? "Cancel" : "取消") {
+                    service.discardSettingsDraft()
+                    page = .overview
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                if service.isVerifying {
+                    Text(l.en ? "Save after the client check" : "请等客户端实测结束后再保存")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
                 Button(l.saveAndCheck) {
                     if service.saveCredentials() {
                         page = .overview
@@ -1087,19 +1149,28 @@ struct MenuBarView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .keyboardShortcut("s", modifiers: .command)
                 .disabled(service.isVerifying)
-                if service.isVerifying {
-                    Text(l.en ? "Save after the client check" : "请等客户端实测结束后再保存").font(.caption)
-                }
             case .history:
-                Button(l.en ? "Clear history" : "清空记录") { confirmClear = true }
-                    .buttonStyle(.plain)
-                    .disabled(service.history.isEmpty)
+                Button {
+                    confirmClear = true
+                } label: {
+                    Text(l.en ? "Clear history" : "清空记录")
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .hoverHighlight(cornerRadius: 5)
+                }
+                .buttonStyle(.plain)
+                .disabled(service.history.isEmpty)
                     .confirmationDialog(l.en ? "Clear all local history?" : "清空全部本机检测记录？",
                                         isPresented: $confirmClear, titleVisibility: .visible) {
                         Button(l.clear, role: .destructive) { service.clearHistory() }
                         Button(l.en ? "Cancel" : "取消", role: .cancel) {}
                     }
+                Spacer()
+                Text(AppVersion.current)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             case .overview:
                 if isV3 {
                     Button {
@@ -1107,11 +1178,19 @@ struct MenuBarView: View {
                         page = .details
                     } label: {
                         Label(l.en ? "Details" : "检测详情", systemImage: "list.bullet.rectangle")
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .hoverHighlight(cornerRadius: 5)
                     }
                     .buttonStyle(.plain)
                     .font(.subheadline.weight(.medium))
-                    Button(l.en ? "Test clients" : "客户端实测") {
+                    Button {
                         page = .verification
+                    } label: {
+                        Label(l.en ? "Clients" : "客户端实测", systemImage: "terminal")
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .hoverHighlight(cornerRadius: 5)
                     }
                     .buttonStyle(.plain)
                     .font(.subheadline)
@@ -1122,40 +1201,77 @@ struct MenuBarView: View {
                     page = .history
                 } label: {
                     Label(l.showHistory(service.history.count), systemImage: "clock.arrow.circlepath")
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .hoverHighlight(cornerRadius: 5)
                 }
                 .buttonStyle(.plain)
                 .font(.subheadline)
 
                 Spacer(minLength: 0)
-                Button {
-                    service.discardSettingsDraft()
-                    page = .settings
-                } label: {
-                    Label(l.settings, systemImage: "gearshape")
+                if isV3 {
+                    Button {
+                        service.discardSettingsDraft()
+                        page = .settings
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.subheadline)
+                            .frame(width: 24, height: 22)
+                            .hoverHighlight(cornerRadius: 5)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(",", modifiers: .command)
+                    .accessibilityLabel(l.settings)
+                    .help(l.settings + " (⌘,)")
+
+                    Menu {
+                        Text("IP Purity Bar \(AppVersion.current)")
+                        Divider()
+                        Button(l.quit, role: .destructive) {
+                            requestQuit()
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.subheadline)
+                            .frame(width: 24, height: 22)
+                            .hoverHighlight(cornerRadius: 5)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel(l.en ? "More options" : "更多操作")
+                    .help(l.en ? "Version and Quit" : "版本与退出")
+                } else {
+                    Button {
+                        service.discardSettingsDraft()
+                        page = .settings
+                    } label: {
+                        Label(l.settings, systemImage: "gearshape")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.subheadline)
+                    .keyboardShortcut(",", modifiers: .command)
+
+                    Text(AppVersion.current)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+
+                    Button(l.quit) {
+                        requestQuit()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .font(.subheadline)
             }
-
-            if page != .overview { Spacer() }
-
-            Text(AppVersion.current)
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.tertiary)
-
-            Button(l.quit) {
-                if service.isVerifying { confirmQuit = true }
-                else { NSApplication.shared.terminate(nil) }
-            }
-            .buttonStyle(.plain)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .confirmationDialog(l.en ? "Client requests may continue and incur charges after quitting."
-                                      : "退出后客户端仍可能继续运行并计费。",
-                                isPresented: $confirmQuit, titleVisibility: .visible) {
-                Button(l.quit, role: .destructive) { NSApplication.shared.terminate(nil) }
-                Button(l.en ? "Cancel" : "取消", role: .cancel) {}
-            }
+        }
+        .confirmationDialog(l.en ? "Client requests may continue and incur charges after quitting."
+                                  : "退出后客户端仍可能继续运行并计费。",
+                            isPresented: $confirmQuit, titleVisibility: .visible) {
+            Button(l.quit, role: .destructive) { NSApplication.shared.terminate(nil) }
+            Button(l.en ? "Cancel" : "取消", role: .cancel) {}
         }
     }
 

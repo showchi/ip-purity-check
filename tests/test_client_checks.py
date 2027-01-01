@@ -409,3 +409,67 @@ time.sleep(30)
                     patch.object(client_checks, "_detect_desktop_apps", return_value=[]):
                 inventory = client_checks.detect_installed_clients()
                 self.assertFalse(any(info["verifiable"] for info in inventory["clients"].values()))
+
+    def test_agy_flags_and_sanitized_failure_reason_classification(self):
+        from ip_purity_check import client_checks
+        agy_args = client_checks._CLIENTS["antigravity"]
+        self.assertEqual(agy_args[0], "agy")
+        self.assertNotIn("--mode", agy_args)
+        self.assertNotIn("default", agy_args)
+
+        cases = (
+            (b'error: invalid value "default" for --mode; secret=xyz', "invalid_flag"),
+            (b"Please log in first before running", "auth_required"),
+            (b"insufficient credits remaining", "quota_exceeded"),
+            (b"HTTP 429 Too Many Requests", "rate_limited"),
+            (b"connection refused to upstream", "network_error"),
+            (b"permission denied by sandbox", "permission_denied"),
+            (b"completely unrecognized opaque output secret-token", None),
+            (b"error: invalid value for api_key", None),
+            (b"Request ID: req-401-xyz", None),
+            (b"pid 403 exited", None),
+            (b"elapsed: 429 ms", None),
+            (b"See https://example.com/billing for docs", None),
+            (b"billing account inactive", "quota_exceeded"),
+            (b"status: 401", "auth_required"),
+            (b"HTTP/1.1 403", "permission_denied"),
+            (b"", None),
+        )
+        for raw, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(client_checks._classify_failure_reason(raw), expected)
+
+        parsed = client_checks.parse_client_checks({
+            "codex": {"status": "verified", "elapsed_ms": 100},
+            "antigravity": {"status": "failed", "elapsed_ms": 411, "reason": "invalid_flag"},
+        })
+        self.assertIsNone(parsed["codex"].reason)
+        self.assertEqual(parsed["antigravity"].reason, "invalid_flag")
+        for bad in (
+            {"codex": {"status": "verified", "elapsed_ms": 10, "reason": "invalid_flag"}},
+            {"codex": {"status": "failed", "elapsed_ms": 10, "reason": "raw stderr leaked"}},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                client_checks.parse_client_checks(bad)
+
+        with TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "agy"
+            tool.write_text(f"""#!{sys.executable}
+import sys
+sys.stderr.write("invalid value 'default' for --mode secret-should-never-leak\\n")
+sys.stderr.write("x" * 70000)
+sys.exit(2)
+""")
+            tool.chmod(0o700)
+            with patch.dict(os.environ, {"PATH": tmp}, clear=True), \
+                    patch("ip_purity_check.client_checks._standard_cli_dirs", return_value=[]):
+                result = client_checks.verify_clients(("antigravity",), "", True)["antigravity"]
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.reason, "invalid_flag")
+            data = sample("JP")
+            data["client_checks"] = {"antigravity": asdict(result)}
+            rep = cli.recompute_report_from_dict(data, ("antigravity",))
+            text = cli.format_report(rep, False)
+            self.assertIn("参数不兼容", text)
+            self.assertNotIn("secret-should-never-leak", json.dumps(asdict(rep)))
+            self.assertNotIn("secret-should-never-leak", text)

@@ -1,22 +1,34 @@
 import SwiftUI
 
+struct SemanticPalette {
+    let colorScheme: ColorScheme
+
+    var positive: Color { colorScheme == .dark ? .green : Color(red: 0.02, green: 0.46, blue: 0.31) }
+    var warning: Color { colorScheme == .dark ? .orange : Color(red: 0.64, green: 0.31, blue: 0.02) }
+    var failure: Color { colorScheme == .dark ? .red : Color(red: 0.75, green: 0.16, blue: 0.15) }
+    var gateway: Color { colorScheme == .dark ? .cyan : Color(red: 0.02, green: 0.37, blue: 0.71) }
+}
+
 struct ReadinessView: View {
     let report: PurityReport
     let l: L10n
     var history: HistoryStatistics? = nil
+    var inventory: ClientInventory? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedService: String?
     @State private var showingRiskEvidence = false
 
-    private var positive: Color { colorScheme == .dark ? .green : Color(red: 0.02, green: 0.46, blue: 0.31) }
-    private var warning: Color { colorScheme == .dark ? .orange : Color(red: 0.64, green: 0.31, blue: 0.02) }
-    private var failure: Color { colorScheme == .dark ? .red : Color(red: 0.75, green: 0.16, blue: 0.15) }
-    private var gateway: Color { colorScheme == .dark ? .cyan : Color(red: 0.02, green: 0.37, blue: 0.71) }
+    private var palette: SemanticPalette { SemanticPalette(colorScheme: colorScheme) }
+    private var positive: Color { palette.positive }
+    private var warning: Color { palette.warning }
+    private var failure: Color { palette.failure }
+    private var gateway: Color { palette.gateway }
 
     var body: some View {
         let notices = l.channelNotices(report, history: history)
         let account = l.accountRecommendation(report, history: history)
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             if account.isFailure { reputationSection(account) }
             if !report.targetServices.isEmpty { serviceComparisonTable }
             if !notices.isEmpty { noticeCard(notices, account: account) }
@@ -109,7 +121,9 @@ struct ReadinessView: View {
         let open = expandedService == service.id
         return VStack(alignment: .leading, spacing: 2) {
             Button {
-                expandedService = open ? nil : service.id
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                    expandedService = open ? nil : service.id
+                }
             } label: {
                 HStack(spacing: 5) {
                     Text(service.title)
@@ -130,16 +144,21 @@ struct ReadinessView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     latency(row.newConnText, tone: row.newConnTone)
                     latency(row.reusedConnText, tone: row.reusedConnTone)
-                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                    Image(systemName: "chevron.right")
                         .font(.caption2.weight(.semibold))
+                        .rotationEffect(.degrees(open ? 90 : 0))
                         .frame(width: 9)
                         .foregroundStyle(.secondary)
                 }
                 .font(.system(size: 12))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .hoverHighlight(cornerRadius: 5)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(row.tooltip)
+            .accessibilityLabel(serviceAccessibilityLabel(service, row: row, open: open))
             .accessibilityHint(l.en ? "Show or hide channel and region details" : "展开或收起入口和地区详情")
 
             if let region = row.regionNote {
@@ -153,15 +172,34 @@ struct ReadinessView: View {
                     .foregroundStyle(test.status == "verified" ? positive : warning)
             }
             if open {
-                Text(row.tooltip)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.vertical, 4)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.detailText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let url = row.policySourceURL {
+                        Link(destination: url) {
+                            HStack(spacing: 3) {
+                                Text(l.en ? "Official region policy" : "查看官方地区说明")
+                                Image(systemName: "arrow.up.right.square")
+                            }
+                            .font(.caption)
+                        }
+                        .help(url.absoluteString)
+                    }
+                }
+                .padding(.vertical, 3)
             }
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 4)
+    }
+
+    private func serviceAccessibilityLabel(_ service: ServiceReport, row: L10n.ServiceTableRowPresentation, open: Bool) -> String {
+        let state = open ? (l.en ? "expanded" : "已展开") : (l.en ? "collapsed" : "已收起")
+        return l.en
+            ? "\(service.title), \(row.scopeLabel), new \(row.newConnText), reused \(row.reusedConnText), \(state)"
+            : "\(service.title)，\(row.scopeLabel)，新建 \(row.newConnText)，复用 \(row.reusedConnText)，\(state)"
     }
 
     private func latency(_ value: String, tone: String) -> some View {
@@ -204,7 +242,7 @@ struct ReadinessView: View {
 
     private var scope: some View {
         let hasClient = report.targetServices.contains { report.clientChecks?[$0.id] != nil }
-        let label = hasClient ? l.clientScope(report)
+        let label = hasClient ? l.clientScope(report, inventory: inventory)
             : (l.en ? "Network only · Sign-in and inference untested" : "仅测网络，未验证登录和模型调用")
         let web = report.usage?["browser"]?.code == "responded"
             ? (l.en ? "Web responded" : "网页入口有响应") : nil
@@ -249,10 +287,21 @@ struct ReadinessView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.22), lineWidth: 0.7))
     }
 
-    private func reputationFact(_ title: String, _ value: String) -> some View {
+    private func reputationFact(_ title: String, _ value: String, tone: Color? = nil, icon: String? = nil) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title).foregroundStyle(.secondary).frame(width: l.en ? 76 : 62, alignment: .leading)
-            Text(value).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                if let icon, let tone {
+                    Image(systemName: icon)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tone)
+                }
+                Text(value)
+                    .fontWeight(tone == nil ? .regular : .medium)
+                    .foregroundStyle(tone ?? Color.primary)
+                    .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -289,7 +338,11 @@ struct ReadinessView: View {
                         .padding()
                 }
             }
-            reputationFact(l.en ? "Records" : "信誉记录", card.records)
+            let recordTone: Color? = risk.observation == "high" ? failure
+                : (risk.observation == "warning" ? warning : nil)
+            let recordIcon: String? = risk.observation == "high" ? "exclamationmark.octagon"
+                : (risk.observation == "warning" ? "exclamationmark.triangle" : nil)
+            reputationFact(l.en ? "Records" : "信誉记录", card.records, tone: recordTone, icon: recordIcon)
                 .help(history.map(l.reputationHistory) ?? card.tooltip)
             reputationFact(l.en ? "Network" : "网络属性", card.network)
             reputationFact(l.en ? "Stability" : "出口稳定性", l.stabilitySummary(history, report: report))
@@ -339,9 +392,46 @@ struct ReadinessView: View {
     }
 }
 
+private struct HoverHighlightModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+            .background(
+                Color.primary.opacity(isEnabled && isHovered ? 0.055 : 0),
+                in: RoundedRectangle(cornerRadius: cornerRadius)
+            )
+            .onHover { hovering in
+                isHovered = hovering
+            }
+    }
+}
+
+private struct PanelBackgroundModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.035),
+                in: RoundedRectangle(cornerRadius: 10)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08), lineWidth: 0.6)
+            )
+    }
+}
+
 extension View {
+    func hoverHighlight(cornerRadius: CGFloat = 6) -> some View {
+        modifier(HoverHighlightModifier(cornerRadius: cornerRadius))
+    }
+
     func panelBackground() -> some View {
-        background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.12), lineWidth: 0.7))
+        modifier(PanelBackgroundModifier())
     }
 }

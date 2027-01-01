@@ -60,6 +60,7 @@ final class CheckerService: ObservableObject {
     @AppStorage("refreshIntervalSeconds") var refreshIntervalSeconds: Int = RefreshInterval.fifteenMinutes.rawValue
     @AppStorage("appLanguage") var appLanguageRaw: String = AppLanguage.system.rawValue
     @AppStorage("appTheme") var appThemeRaw: String = AppTheme.system.rawValue
+    @AppStorage("menuBarMonochrome") var menuBarMonochrome: Bool = false
 
     var appLanguage: AppLanguage {
         get { AppLanguage(rawValue: appLanguageRaw) ?? .system }

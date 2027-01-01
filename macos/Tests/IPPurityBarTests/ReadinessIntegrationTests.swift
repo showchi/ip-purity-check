@@ -768,8 +768,8 @@ final class ReadinessIntegrationTests: XCTestCase {
         let speed = try XCTUnwrap(first.targetServices.first?.speed)
         XCTAssertEqual(first.verdict, "WARN")
         XCTAssertNil(speed.score)
-        XCTAssertTrue(L10n(en: false).speedLabel(speed).contains("热连失败"))
-        XCTAssertTrue(L10n(en: true).speedLabel(speed).contains("Warm probe failed"))
+        XCTAssertTrue(L10n(en: false).speedLabel(speed).contains("复用探测失败"))
+        XCTAssertTrue(L10n(en: true).speedLabel(speed).contains("Reuse probe failed"))
         let index = try XCTUnwrap(first.checks.firstIndex { $0.checkId == "openai_api" })
         first.checks[index] = CheckItem(checkId: "openai_api", name: "API", status: "fail", summary: "", details: "",
                                         reasonCode: "API_ACCESS_DENIED", layer: "L2", meta: CheckMeta(httpStatus: 403))

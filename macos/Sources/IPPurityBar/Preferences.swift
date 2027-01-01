@@ -151,6 +151,20 @@ struct L10n {
     var scamURLTitle: String { en ? "Scamalytics API URL (optional, https://)" : "Scamalytics API URL（可选，仅支持 https://）" }
     var scamKeyTitle: String { en ? "Scamalytics API Key (optional, Keychain)" : "Scamalytics API Key（可选，存系统钥匙串）" }
     var ipqsTitle: String { en ? "IPQS API Key (optional, Keychain)" : "IPQS API Key（可选，存系统钥匙串）" }
+    var proxyLabel: String { en ? "Manual proxy" : "手动代理" }
+    var repoLabel: String { en ? "CLI repo" : "CLI 仓库" }
+    var abuseLabel: String { en ? "AbuseIPDB Key" : "AbuseIPDB Key" }
+    var scamURLLabel: String { en ? "Scamalytics URL" : "Scamalytics URL" }
+    var scamKeyLabel: String { en ? "Scamalytics Key" : "Scamalytics Key" }
+    var ipqsLabel: String { en ? "IPQS Key" : "IPQS Key" }
+    var networkFooter: String {
+        en ? "Leave proxy blank to use environment, macOS system proxy, then default / TUN. CLI repo is optional and reads local .env."
+           : "代理留空依次使用环境变量、macOS 系统代理与默认网络 / TUN；CLI 仓库可选，优先运行源码并读取 .env。"
+    }
+    var credentialsFooter: String {
+        en ? "All credentials are optional and stored in macOS Keychain. Scamalytics URL must use https://."
+           : "风险库凭据均为可选，保存于系统钥匙串；Scamalytics URL 仅支持 https://。"
+    }
     var keyPlaceholder: String { en ? "Optional (fallback to .env)" : "留空则读取 .env 或跳过" }
     var saveAndCheck: String { en ? "Save & Check" : "保存并检测" }
 

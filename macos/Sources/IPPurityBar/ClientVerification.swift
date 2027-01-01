@@ -26,11 +26,16 @@ struct VerificationPlan {
         let results = report.clientChecks ?? [:]
         guard !clients.isEmpty else { return results.isEmpty }
         let expected = Set(clients.map(\.rawValue))
+        let allowedReasons: Set<String> = [
+            "invalid_flag", "auth_required", "quota_exceeded",
+            "rate_limited", "network_error", "permission_denied"
+        ]
         return report.isV3 && Set(results.keys) == expected
             && expected.isSubset(of: report.targetServices.map(\.id))
             && results.values.allSatisfy {
                 ["verified", "missing", "timeout", "failed", "unexpected", "unavailable"].contains($0.status)
                     && (0...Int(Int32.max)).contains($0.elapsedMs)
+                    && ($0.reason == nil || ($0.status == "failed" && allowedReasons.contains($0.reason!)))
             }
     }
 }

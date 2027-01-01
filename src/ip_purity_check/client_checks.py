@@ -21,16 +21,58 @@ from .system_proxy import SystemProxyConfig, system_proxy_no_proxy_entries
 
 _TIMEOUT = 45
 _MAX_OUTPUT_BYTES = 1024 * 1024
+_MAX_STDERR_BYTES = 64 * 1024
 _CLIENTS = {
     "codex": ("codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
               "--ignore-user-config", "--json"),
     "claude": ("claude", "--no-session-persistence", "--tools", "", "--strict-mcp-config",
                "--max-turns", "1", "--output-format", "json", "-p"),
     "gemini": ("gemini", "--output-format", "json", "-p"),
-    "antigravity": ("agy", "--sandbox", "--mode", "default", "--print-timeout", "40s",
+    "antigravity": ("agy", "--sandbox", "--print-timeout", "40s",
                     "--output-format", "json", "-p"),
 }
 _STATUSES = ("verified", "missing", "timeout", "failed", "unexpected", "unavailable")
+_FAILURE_REASONS = (
+    "invalid_flag",
+    "auth_required",
+    "quota_exceeded",
+    "rate_limited",
+    "network_error",
+    "permission_denied",
+)
+_FAILURE_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("invalid_flag", re.compile(
+        r"unknown flag|invalid value\b[^\n]{0,40}\bfor\s+--?[a-z0-9_-]+|invalid choice|unrecognized option"
+        r"|flag provided but not defined|unknown option|unsupported [a-z0-9_-]*flag"
+        r"|not a valid [a-z0-9_-]*mode|invalid [a-z0-9_-]*mode",
+        re.IGNORECASE,
+    )),
+    ("auth_required", re.compile(
+        r"not logged in|please (?:log|sign) in|login required|unauthorized|authentication required"
+        r"|invalid api key|missing api key|api key .*not found|no credentials|unauthenticated"
+        r"|(?:http(?:/[0-9.]+)?|status|code|error)\D{0,12}401\b",
+        re.IGNORECASE,
+    )),
+    ("quota_exceeded", re.compile(
+        r"insufficient[ _]?(?:credits|quota|balance)|quota exceeded|credit balance|out of credits"
+        r"|billing (?:error|issue|limit|required|inactive|account)",
+        re.IGNORECASE,
+    )),
+    ("rate_limited", re.compile(
+        r"rate[ _-]?limit|too many requests|(?:http(?:/[0-9.]+)?|status|code|error)\D{0,12}429\b",
+        re.IGNORECASE,
+    )),
+    ("network_error", re.compile(
+        r"could not resolve|connection refused|network is unreachable|econnrefused|enotfound|etimedout"
+        r"|tls handshake|ssl certificate|failed to connect|proxy error|connect error|timed out",
+        re.IGNORECASE,
+    )),
+    ("permission_denied", re.compile(
+        r"permission denied|sandbox .*denied|access denied|forbidden"
+        r"|(?:http(?:/[0-9.]+)?|status|code|error)\D{0,12}403\b",
+        re.IGNORECASE,
+    )),
+)
 _DESKTOP_APPS: Dict[str, Tuple[str, ...]] = {
     "codex": ("ChatGPT.app", "Codex.app"),
     "claude": ("Claude.app",),
@@ -46,13 +88,30 @@ def parse_client_checks(raw: Any) -> Dict[str, ClientCheck]:
         raise ValueError("client_checks 必须为对象")
     result = {}
     for name, row in raw.items():
-        if name not in ALL_TARGET_SERVICES or not isinstance(row, dict) or set(row) != {"status", "elapsed_ms"}:
+        if name not in ALL_TARGET_SERVICES or not isinstance(row, dict):
+            raise ValueError("client_checks 服务或字段不合法")
+        keys = set(row)
+        if not ({"status", "elapsed_ms"} <= keys <= {"status", "elapsed_ms", "reason"}):
             raise ValueError("client_checks 服务或字段不合法")
         ms = row["elapsed_ms"]
+        reason = row.get("reason")
         if row["status"] not in _STATUSES or type(ms) is not int or not 0 <= ms <= 2**31 - 1:
             raise ValueError("客户端验证结果不合法")
-        result[name] = ClientCheck(row["status"], ms)
+        if reason is not None and (row["status"] != "failed" or reason not in _FAILURE_REASONS):
+            raise ValueError("客户端验证结果不合法")
+        result[name] = ClientCheck(row["status"], ms, reason=reason)
     return result
+
+
+def _classify_failure_reason(raw_stderr: bytes) -> Optional[str]:
+    """仅从有界 stderr 提取脱敏分类码，不返回或持久化任何原始输出。"""
+    if not raw_stderr:
+        return None
+    text = raw_stderr.decode("utf-8", errors="ignore")
+    for code, pattern in _FAILURE_PATTERNS:
+        if pattern.search(text):
+            return code
+    return None
 
 
 def _matches(name: str, raw: bytes, expected: str) -> bool:
@@ -284,52 +343,72 @@ def _apply_proxy_env(
                 env[key] = os.environ[key]
 
 
-def _read_bounded_stdout(proc: subprocess.Popen, timeout: float, limit: int) -> Tuple[str, bytes]:
-    fd: Optional[int] = None
-    if os.name == "posix" and proc.stdout is not None:
+def _read_bounded_streams(
+    proc: subprocess.Popen,
+    timeout: float,
+    limit: int,
+    stderr_limit: int = _MAX_STDERR_BYTES,
+) -> Tuple[str, bytes, bytes]:
+    def valid_fd(stream: Any) -> Optional[int]:
+        if os.name != "posix" or stream is None:
+            return None
         try:
-            raw_fd = proc.stdout.fileno()
+            raw_fd = stream.fileno()
             if isinstance(raw_fd, int) and raw_fd >= 0:
-                fd = raw_fd
+                return raw_fd
         except (AttributeError, OSError, ValueError):
-            fd = None
-    if fd is None:
+            pass
+        return None
+
+    out_fd = valid_fd(proc.stdout)
+    err_fd = valid_fd(proc.stderr)
+    if out_fd is None:
         try:
-            output, _ = proc.communicate(timeout=timeout)
+            output, err_output = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             _stop(proc)
-            return "timeout", b""
-        if len(output) > limit:
-            return "overflow", b""
-        return "ok", output
+            return "timeout", b"", b""
+        out_bytes = b"" if output is None else output
+        err_bytes = b"" if err_output is None else err_output[:stderr_limit]
+        if len(out_bytes) > limit:
+            return "overflow", b"", err_bytes
+        return "ok", out_bytes, err_bytes
 
     deadline = time.monotonic() + timeout
-    buf = bytearray()
+    out_buf = bytearray()
+    err_buf = bytearray()
     with selectors.DefaultSelector() as sel:
-        sel.register(fd, selectors.EVENT_READ)
-        while True:
+        sel.register(out_fd, selectors.EVENT_READ, data="stdout")
+        if err_fd is not None and err_fd != out_fd:
+            sel.register(err_fd, selectors.EVENT_READ, data="stderr")
+        while sel.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _stop(proc)
-                return "timeout", b""
+                return "timeout", b"", bytes(err_buf)
             events = sel.select(timeout=remaining)
             if not events:
                 _stop(proc)
-                return "timeout", b""
-            chunk = os.read(fd, min(65536, limit + 1 - len(buf)))
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if len(buf) > limit:
-                _stop(proc)
-                return "overflow", b""
+                return "timeout", b"", bytes(err_buf)
+            for key, _ in events:
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fd)
+                    continue
+                if key.data == "stdout":
+                    if len(out_buf) + len(chunk) > limit:
+                        _stop(proc)
+                        return "overflow", b"", bytes(err_buf)
+                    out_buf.extend(chunk)
+                elif len(err_buf) < stderr_limit:
+                    err_buf.extend(chunk[: stderr_limit - len(err_buf)])
     remaining = max(0.0, deadline - time.monotonic())
     try:
         proc.wait(timeout=remaining)
     except subprocess.TimeoutExpired:
         _stop(proc)
-        return "timeout", b""
-    return "ok", bytes(buf)
+        return "timeout", b"", bytes(err_buf)
+    return "ok", bytes(out_buf), bytes(err_buf)
 
 
 def _run(
@@ -337,12 +416,12 @@ def _run(
     proxy: str,
     direct: bool,
     system_proxy: Optional[SystemProxyConfig] = None,
-) -> str:
+) -> Tuple[str, Optional[str]]:
     binary, *args = _CLIENTS[name]
     # 不从项目目录或相对 PATH 选取同名程序。仅继承客户端执行和对应账号所需的环境。
     path, paths, temp_root = _resolve_client(binary)
     if not path:
-        return "missing"
+        return "missing", None
     names = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "SHELL", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
              "XDG_STATE_HOME", "XDG_CACHE_HOME", "SystemRoot", "APPDATA", "LOCALAPPDATA", "USERPROFILE")
     account = {"codex": ("CODEX_HOME", "OPENAI_API_KEY"), "claude": ("CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY"),
@@ -354,20 +433,20 @@ def _run(
     prompt = "Do not use tools or access files. Reply with exactly this text and nothing else: " + expected
     with tempfile.TemporaryDirectory(prefix="ip-purity-check-", dir=temp_root) as empty:
         with subprocess.Popen([path, *args, prompt], cwd=empty, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               start_new_session=os.name == "posix") as proc:
             try:
-                read_state, output = _read_bounded_stdout(proc, _TIMEOUT, _MAX_OUTPUT_BYTES)
+                read_state, output, err_output = _read_bounded_streams(proc, _TIMEOUT, _MAX_OUTPUT_BYTES)
             except BaseException:
                 _stop(proc)
                 raise
             if read_state == "timeout":
-                return "timeout"
+                return "timeout", None
             if read_state == "overflow":
-                return "unexpected"
+                return "unexpected", None
             if proc.returncode:
-                return "failed"
-            return "verified" if _matches(name, output, expected) else "unexpected"
+                return "failed", _classify_failure_reason(err_output)
+            return ("verified" if _matches(name, output, expected) else "unexpected"), None
 
 
 def verify_clients(
@@ -380,8 +459,8 @@ def verify_clients(
     for name in names:
         start = time.monotonic()
         try:
-            status = _run(name, proxy, direct, system_proxy=system_proxy)
+            status, reason = _run(name, proxy, direct, system_proxy=system_proxy)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            status = "unavailable"
-        results[name] = ClientCheck(status, int((time.monotonic() - start) * 1000))
+            status, reason = "unavailable", None
+        results[name] = ClientCheck(status, int((time.monotonic() - start) * 1000), reason=reason)
     return results

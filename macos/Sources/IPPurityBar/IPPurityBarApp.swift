@@ -9,11 +9,16 @@ struct IPPurityBarApp: App {
             MenuBarView(service: service)
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: service.menuBarSymbol)
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(service.statusColor, Color.primary)
+                if service.menuBarMonochrome {
+                    Image(systemName: service.menuBarSymbol)
+                        .symbolRenderingMode(.monochrome)
+                } else {
+                    Image(systemName: service.menuBarSymbol)
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(service.statusColor, Color.primary)
+                }
                 Text(service.menuBarTitle)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
             }
         }
         .menuBarExtraStyle(.window)
